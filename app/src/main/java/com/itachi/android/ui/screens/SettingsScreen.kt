@@ -104,9 +104,11 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
     val provider = AiProvider.of(selectedId) ?: AiProvider.all.first()
     var keyInput by remember(selectedId) { mutableStateOf("") } // Clears unsaved key when switching providers!
     var customUrl by remember { mutableStateOf(container.settings.get("cloud.url", "http://127.0.0.1:8080/v1")) }
-    var modelInput by remember(selectedId) { mutableStateOf(container.cloudMind.modelFor(provider)) }
+    var modelInput by remember(selectedId) { mutableStateOf(container.cloudMind.modelFor(provider, deep = false)) }
+    var deepModelInput by remember(selectedId) { mutableStateOf(container.cloudMind.deepModelFor(provider)) }
     var allowPrivate by remember { mutableStateOf(container.settings.flag("cloud.private", false)) }
     var geminiLiveOn by remember { mutableStateOf(container.settings.flag("voice.gemini_live", true)) }
+    var autoDeepOn by remember { mutableStateOf(container.settings.flag("router.auto_deep", true)) }
     var statusMsg by remember { mutableStateOf("") }
     var discoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
     val hasSavedKey = remember(selectedId, statusMsg) { container.secrets.has(provider.secretName) }
@@ -167,7 +169,15 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
                     OutlinedTextField(
                         value = modelInput,
                         onValueChange = { modelInput = it },
-                        label = { Text("模型名称") },
+                        label = { Text("日常快速模型 (Fast)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = deepModelInput,
+                        onValueChange = { deepModelInput = it },
+                        label = { Text("深度推理模型 (Deep，可选，留空复用快速模型)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -185,6 +195,7 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
                                 if (modelInput.isNotBlank()) {
                                     container.settings.set("cloud.model.${provider.id}", modelInput.trim(), Origin.OWNER)
                                 }
+                                container.settings.set("cloud.deep_model.${provider.id}", deepModelInput.trim(), Origin.OWNER)
                                 container.settings.set("mind.cloud", "true", Origin.OWNER)
                                 statusMsg = "配置已通过 AndroidKeyStore 加密保存。"
                             },
@@ -252,6 +263,19 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(Modifier.weight(1f)) {
+                            Text("零延迟本地决策路由 (自动深焦)", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("本机 <1ms 粘性决策：口语指令直达本机，日常对话走快速模型保护缓存，复杂对比/架构分析自动切换深焦（零额外网络延迟与内存占用）。", color = ItachiColors.MutedText, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = autoDeepOn,
+                            onCheckedChange = {
+                                autoDeepOn = it
+                                container.settings.set("router.auto_deep", it.toString(), Origin.OWNER)
+                            }
+                        )
+                    }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(Modifier.weight(1f)) {
                             Text("允许在线 AI 查看私密内容 (cloud.private)", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)

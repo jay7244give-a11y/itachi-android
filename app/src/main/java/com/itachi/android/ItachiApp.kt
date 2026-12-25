@@ -75,6 +75,9 @@ class ItachiContainer(app: Application) {
     private val _stepLabel = MutableStateFlow("")
     val stepLabel: StateFlow<String> = _stepLabel.asStateFlow()
 
+    private val _autoDeepActive = MutableStateFlow(false)
+    val autoDeepActive: StateFlow<Boolean> = _autoDeepActive.asStateFlow()
+
     private val _latestScene = MutableStateFlow<Scene?>(null)
     val latestScene: StateFlow<Scene?> = _latestScene.asStateFlow()
 
@@ -103,10 +106,11 @@ class ItachiContainer(app: Application) {
         hands = hands,
         clock = clock,
         onMood = { _mood.value = it; if (it == "idle") _stepLabel.value = "" },
-        onStep = { _stepLabel.value = "执行工具：$it" },
+        onStep = { _stepLabel.value = if (it.startsWith("智能路由")) it else "执行工具：$it" },
         onScene = { _latestScene.value = it },
         onStopRequested = { voice.stopAll() },
-        onStateChanged = { refreshReactiveState() }
+        onStateChanged = { refreshReactiveState() },
+        onAutoDeep = { _autoDeepActive.value = it }
     )
 
     val voice: AndroidVoiceEngine = AndroidVoiceEngine(

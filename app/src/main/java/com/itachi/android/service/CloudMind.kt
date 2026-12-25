@@ -122,7 +122,11 @@ class CloudMind(
     override val isPrivate: Boolean
         get() = settings.flag("cloud.private", false) || (chosen.id == "custom" && isLoopback(baseUrl(chosen)))
 
-    fun modelFor(p: AiProvider): String {
+    fun modelFor(p: AiProvider, deep: Boolean = false): String {
+        if (deep) {
+            val deepSaved = settings.get("cloud.deep_model.${p.id}", "").trim()
+            if (deepSaved.isNotBlank()) return deepSaved
+        }
         val saved = settings.get("cloud.model.${p.id}", "")
         if (saved.isNotBlank()) return saved
         return when (p.id) {
@@ -133,6 +137,8 @@ class CloudMind(
             else -> ""
         }
     }
+
+    fun deepModelFor(p: AiProvider): String = settings.get("cloud.deep_model.${p.id}", "").trim()
 
     fun isReady(p: AiProvider): Boolean =
         baseUrl(p).isNotBlank() && (p.id == "custom" || secrets.has(p.secretName)) && modelFor(p).isNotBlank()
@@ -184,7 +190,7 @@ class CloudMind(
         deep: Boolean,
         maxTokens: Int
     ): JsonObject = withContext(Dispatchers.IO) {
-        val model = modelFor(p)
+        val model = modelFor(p, deep = deep)
         if (model.isBlank()) throw IllegalStateException("请先在设置中为 ${p.name} 选择模型。")
 
         repeat(5) { attempt ->

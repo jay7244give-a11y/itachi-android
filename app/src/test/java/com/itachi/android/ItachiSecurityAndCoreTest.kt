@@ -440,4 +440,125 @@ class ItachiSecurityAndCoreTest {
         assertTrue(ItachiAccessibilityService.isProtectedPackage("com.eg.android.AlipayGphone"))
         db.close()
     }
+
+    @Test
+    fun decisionRouter_zeroLatencyRoutingStickyCacheAndDualModelSelection() = runTest {
+        val now = 1_760_000_000_000L
+
+        // 1. Colloquial Android mobile intents route to LOCAL_FAST (<1ms, zero network)
+        val loud = com.itachi.android.core.mind.DecisionRouter.decide("太吵了", nowMs = now)
+        assertEquals(com.itachi.android.core.mind.RouteLane.LOCAL_FAST, loud.lane)
+        assertEquals("volume", loud.intent?.name)
+        assertEquals("down", loud.intent?.get("dir"))
+
+        val quiet = com.itachi.android.core.mind.DecisionRouter.decide("听不清", nowMs = now)
+        assertEquals(com.itachi.android.core.mind.RouteLane.LOCAL_FAST, quiet.lane)
+        assertEquals("up", quiet.intent?.get("dir"))
+
+        val remind = com.itachi.android.core.mind.DecisionRouter.decide("10分钟后叫我吃药", nowMs = now)
+        assertEquals(com.itachi.android.core.mind.RouteLane.LOCAL_FAST, remind.lane)
+        assertEquals("remind", remind.intent?.name)
+        val parsedRemind = com.itachi.android.core.mind.WhenParser.parse(remind.intent?.get("about").orEmpty(), now)
+        assertEquals(now + 10L * 60_000L, parsedRemind.atMs)
+
+        // 2. Safety control intent ALWAYS stays LOCAL_FAST even when manualDeep is true
+        val emergency = com.itachi.android.core.mind.DecisionRouter.decide("停止", manualDeep = true, nowMs = now)
+        assertEquals(com.itachi.android.core.mind.RouteLane.LOCAL_FAST, emergency.lane)
+        assertEquals("stop", emergency.intent?.name)
+
+        // 3. Routine short mobile chat stays on CLOUD_FAST (no latency tax, protects prompt cache)
+        val casual = com.itachi.android.core.mind.DecisionRouter.decide("今天晚餐吃点什么好呢", nowMs = now)
+        assertEquals(com.itachi.android.core.mind.RouteLane.CLOUD_FAST, casual.lane)
+        assertFalse(casual.autoDeep)
+
+        // 4. Complex multi-step / comparative / architectural requests auto-escalate to CLOUD_DEEP
+        val complexZh = com.itachi.android.core.mind.DecisionRouter.decide(
+            "帮我深度分析并对比 Gemini 2.5 Flash 和 Pro 在安卓端的应用场景，制定一套架构方案",
+            nowMs = now
+        )
+        assertEquals(com.itachi.android.core.mind.RouteLane.CLOUD_DEEP, complexZh.lane)
+        assertTrue(complexZh.autoDeep)
+
+        val complexEn = com.itachi.android.core.mind.DecisionRouter.decide(
+            "Compare Room vs raw SQLite WAL trade-offs and design a migration architecture",
+            nowMs = now
+        )
+        assertEquals(com.itachi.android.core.mind.RouteLane.CLOUD_DEEP, complexEn.lane)
+        assertTrue(complexEn.autoDeep)
+
+        // 5. Sticky phase routing preserves DEEP prompt cache on short follow-ups within 3 minutes
+        val followUp = com.itachi.android.core.mind.DecisionRouter.decide(
+            "继续展开说说第二步",
+            lastCloudLane = com.itachi.android.core.mind.RouteLane.CLOUD_DEEP,
+            lastCloudLaneAtMs = now - 60_000L,
+            nowMs = now
+        )
+        assertEquals(com.itachi.android.core.mind.RouteLane.CLOUD_DEEP, followUp.lane)
+        assertTrue(followUp.stickyKept)
+
+        // After 3-min window expires, short follow-up returns to CLOUD_FAST
+        val expiredFollowUp = com.itachi.android.core.mind.DecisionRouter.decide(
+            "继续展开说说第二步",
+            lastCloudLane = com.itachi.android.core.mind.RouteLane.CLOUD_DEEP,
+            lastCloudLaneAtMs = now - 5L * 60_000L,
+            nowMs = now
+        )
+        assertEquals(com.itachi.android.core.mind.RouteLane.CLOUD_FAST, expiredFollowUp.lane)
+
+        // 6. Dual-model selection in CloudMind: Fast vs optional Deep model override
+        val db = JvmSqlDriver()
+        val clock = FakeItachiClock(now)
+        val events = EventLog(db, clock)
+        val settings = SettingsStore(db, events, clock)
+        val secrets = InMemorySecretsStore()
+        val usage = UsageTracker(db, settings, clock)
+        val cloud = CloudMind(settings, secrets, usage)
+        val gemini = com.itachi.android.service.AiProvider.of("gemini")!!
+
+        // Default: both Fast and Deep fall back to gemini-2.5-flash when deep_model is blank
+        assertEquals("gemini-2.5-flash", cloud.modelFor(gemini, deep = false))
+        assertEquals("gemini-2.5-flash", cloud.modelFor(gemini, deep = true))
+
+        // When user sets a dedicated Deep model, Fast stays flash and Deep switches to pro
+        settings.set("cloud.deep_model.gemini", "gemini-2.5-pro", Origin.OWNER)
+        assertEquals("gemini-2.5-flash", cloud.modelFor(gemini, deep = false))
+        assertEquals("gemini-2.5-pro", cloud.modelFor(gemini, deep = true))
+
+        // 7. End-to-end Assistant auto-deep callback & Cortex deep flag verification
+        val observedDeepFlags = mutableListOf<Boolean>()
+        val fakeMind = object : IMind {
+            override val id = "fake"
+            override val isPrivate = true
+            override val isAvailable = true
+            override suspend fun chat(messages: JsonArray, tools: JsonArray?, deep: Boolean, maxTokens: Int): JsonObject {
+                observedDeepFlags.add(deep)
+                return buildJsonObject {
+                    put("choices", buildJsonArray {
+                        add(buildJsonObject {
+                            put("message", buildJsonObject { put("content", "已分析完成") })
+                        })
+                    })
+                }
+            }
+        }
+        val memory = MemoryStore(db, events, clock)
+        val work = WorkStore(db, memory, clock)
+        val reminders = ReminderStore(db, clock)
+        val chats = ChatImportStore(db, clock)
+        val guardian = GuardianService(db, events, settings, clock)
+        val autoDeepEvents = mutableListOf<Boolean>()
+        val assistant = Assistant(
+            db, guardian, memory, work, reminders, chats, settings, cloud,
+            Cortex { listOf(fakeMind) }, FakeHands(), clock,
+            onAutoDeep = { autoDeepEvents.add(it) }
+        )
+
+        val r1 = assistant.ask("推荐一本轻松的科幻小说")
+        assertFalse(r1.deep)
+        val r2 = assistant.ask("帮我深度分析安卓端本地路由和云端路由的架构利弊权衡")
+        assertTrue(r2.deep)
+        assertTrue(autoDeepEvents.contains(true))
+        assertEquals(listOf(false, true), observedDeepFlags)
+        db.close()
+    }
 }

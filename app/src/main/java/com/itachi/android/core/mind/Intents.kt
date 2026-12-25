@@ -350,14 +350,25 @@ object IntentRouter {
             "time" to Regex("^(what(?:'s| is) (?:the )?(?:time|date)|现在几点|几点了|今天几号|今天星期几)[?？.!！。]*$", RegexOption.IGNORE_CASE),
             "agenda" to Regex("(what should i (?:do|work on)|today'?s (?:plan|agenda|schedule)|brief me|今天(?:的)?(?:计划|日程|安排|待办|要做什么)|今日计划)", RegexOption.IGNORE_CASE),
             "issues" to Regex("(any (?:problems?|issues?|risks?)|what needs (?:my )?attention|有什么(?:风险|问题|紧急事项|快逾期))", RegexOption.IGNORE_CASE),
-            "remind" to Regex("^(?:remind me(?: to)?|提醒我|设(?:置)?(?:一个)?提醒)[\\s:：,]*(?<about>.+)$", RegexOption.IGNORE_CASE),
+            "remind" to Regex(
+                "^(?:(?:remind me(?: to)?|提醒我|设(?:置)?(?:一个)?提醒|别忘了(?:提醒我|叫我)?)[\\s:：,]*(?<about>.+)|" +
+                    "(?<whenLead>(?:\\d+|一|两|二|三|四|五|六|七|八|九|十|半)\\s*(?:个)?(?:分钟|分|小时)(?:后|之后|以后))(?:提醒我|叫我|通知我)[\\s:：,]*(?<aboutLead>.+))$",
+                RegexOption.IGNORE_CASE
+            ),
             "task.add" to Regex("^(?:add(?: a)? task|new task|todo|添加任务|新建任务|记个待办|待办)[\\s:：,]*(?<title>.+)$", RegexOption.IGNORE_CASE),
             "task.done" to Regex("^(?:(?:i )?(?:finished|completed|done with)|完成任务|已完成|标记完成)[\\s:：,]*(?<task>.+)$", RegexOption.IGNORE_CASE),
             "task.start" to Regex("^(?:start(?:ing)?(?: work on)?|开始任务|开始做)[\\s:：,]*(?<task>.+)$", RegexOption.IGNORE_CASE),
             "video.new" to Regex("^(?:new video|plan(?: a)? video|新视频项目|规划视频)[\\s:：,]*(?<title>.+)$", RegexOption.IGNORE_CASE),
             "recall" to Regex("^(?:what do you (?:know|remember) about|回忆一下|你记得关于|查一下记忆)[\\s:：,]*(?<topic>.*?)[?？]*$", RegexOption.IGNORE_CASE),
             "weather" to Regex("^(?:weather(?: in)?|what'?s the weather(?: in)?|天气|查(?:一下)?天气|(?<city1>[\\u4e00-\\u9fa5A-Za-z\\s]{2,20})(?:的)?天气)[\\s]*(?<city2>[\\u4e00-\\u9fa5A-Za-z\\s]{0,20})[?？]*$", RegexOption.IGNORE_CASE),
-            "volume" to Regex("^(?:(?:turn |set )?volume\\s+(?<dir>up|down|mute|unmute|louder|quieter|quiet|soft|\\d+%?)|(?:音量|声音)(?:调)?(?<dirZh>大|高|小|低|静音|调到\\d+%?))[.!！。]*$", RegexOption.IGNORE_CASE),
+            "volume" to Regex(
+                "^(?:(?:turn |set )?volume\\s+(?<dir>up|down|mute|unmute|louder|quieter|quiet|soft|\\d+%?)|" +
+                    "(?:音量|声音)(?:调)?(?<dirZh>大|高|小|低|静音|调到\\d+%?)(?:一点|些)?|" +
+                    "(?<dirDown>太吵了|声音太吵了?|有点吵|太响了|声音轻(?:一)?点|声音小(?:一)?点|小声(?:一)?点|调小(?:一)?点|too loud|turn it down|quieter please)|" +
+                    "(?<dirUp>听不清|声音太小了?|太轻了|声音大(?:一)?点|大声(?:一)?点|调大(?:一)?点|too quiet|turn it up|louder please)|" +
+                    "(?<dirMute>静音|消音|mute(?: please)?))[.!！。]*$",
+                RegexOption.IGNORE_CASE
+            ),
             "media" to Regex("^(?<op>pause|play|next|previous|暂停|继续播放|播放|下一首|上一首)(?: (?:music|video|song|playback|音乐|视频))?[.!！。]*$", RegexOption.IGNORE_CASE),
             "screen.look" to Regex("^(?:what(?:'s| is) on (?:my )?screen|look at (?:the )?screen|看看屏幕上有什么|读取屏幕|查看当前屏幕)[?？.!！。]*$", RegexOption.IGNORE_CASE),
             "click" to Regex("^(?:click|press|tap|点击|点一下|按下)(?: on)?(?: the)?\\s*(?<label>.+?)[.!！。]*$", RegexOption.IGNORE_CASE),
@@ -375,8 +386,19 @@ object IntentRouter {
         for ((name, rx) in rules) {
             val m = rx.matchEntire(t) ?: rx.find(t).takeIf { name in setOf("agenda", "issues") } ?: continue
             val slots = mutableMapOf<String, String>()
-            for (g in listOf("about", "title", "task", "topic", "city1", "city2", "dir", "dirZh", "op", "label", "text", "site", "q", "app", "t1", "t2", "t3")) {
+            for (g in listOf("about", "whenLead", "aboutLead", "title", "task", "topic", "city1", "city2", "dir", "dirZh", "dirDown", "dirUp", "dirMute", "op", "label", "text", "site", "q", "app", "t1", "t2", "t3")) {
                 runCatching { m.groups[g]?.value?.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { slots[g] = it }
+            }
+            if (name == "remind" && slots["about"].isNullOrBlank()) {
+                val lead = listOfNotNull(slots["whenLead"], slots["aboutLead"]).joinToString(" ").trim()
+                if (lead.isNotEmpty()) slots["about"] = lead
+            }
+            if (name == "volume" && slots["dir"].isNullOrBlank() && slots["dirZh"].isNullOrBlank()) {
+                when {
+                    !slots["dirDown"].isNullOrBlank() -> slots["dir"] = "down"
+                    !slots["dirUp"].isNullOrBlank() -> slots["dir"] = "up"
+                    !slots["dirMute"].isNullOrBlank() -> slots["dir"] = "mute"
+                }
             }
             if (name == "explain") {
                 slots["topic"] = slots["t1"] ?: slots["t2"] ?: slots["t3"] ?: ""

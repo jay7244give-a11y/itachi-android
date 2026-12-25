@@ -74,6 +74,7 @@ fun CockpitScreen(
     val voiceState by container.voice.state.collectAsState()
     val mood by container.mood.collectAsState()
     val stepLabel by container.stepLabel.collectAsState()
+    val autoDeepActive by container.autoDeepActive.collectAsState()
     val turns by container.turns.collectAsState()
     val halted by container.halted.collectAsState()
     val pendingApprovals by container.pendingApprovals.collectAsState()
@@ -85,6 +86,7 @@ fun CockpitScreen(
     var macroName by remember { mutableStateOf("") }
     var macroCmd by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val effectiveDeepFocus = deepFocus || autoDeepActive
 
     LaunchedEffect(turns.size) {
         if (turns.isNotEmpty()) listState.animateScrollToItem(turns.lastIndex)
@@ -171,21 +173,25 @@ fun CockpitScreen(
                         halted -> "紧急停止已激活"
                         stepLabel.isNotBlank() -> stepLabel
                         voiceState.caption.isNotBlank() -> voiceState.caption.take(36)
-                        else -> "${voiceState.engineLabel} · ${if (deepFocus) "金色深焦推理" else "常规模式"}"
+                        else -> "${voiceState.engineLabel} · ${if (effectiveDeepFocus) "金色深焦推理" else "智能路由就绪"}"
                     },
-                    color = if (halted) ItachiColors.AlertRed else ItachiColors.MutedText,
+                    color = when {
+                        halted -> ItachiColors.AlertRed
+                        autoDeepActive -> ItachiColors.DeepGold
+                        else -> ItachiColors.MutedText
+                    },
                     fontSize = 11.sp
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AssistChip(
                     onClick = { deepFocus = !deepFocus },
-                    label = { Text(if (deepFocus) "深焦" else "常规", fontSize = 11.sp) },
+                    label = { Text(if (deepFocus) "深焦" else "自动", fontSize = 11.sp) },
                     leadingIcon = { Icon(Icons.Default.AutoAwesome, null, Modifier.size(14.dp)) },
                     colors = AssistChipDefaults.assistChipColors(
-                        containerColor = if (deepFocus) ItachiColors.DeepGold.copy(alpha = 0.22f) else ItachiColors.GlassCard,
-                        labelColor = if (deepFocus) ItachiColors.DeepGold else ItachiColors.CyanBright,
-                        leadingIconContentColor = if (deepFocus) ItachiColors.DeepGold else ItachiColors.CyanBright
+                        containerColor = if (effectiveDeepFocus) ItachiColors.DeepGold.copy(alpha = 0.22f) else ItachiColors.GlassCard,
+                        labelColor = if (effectiveDeepFocus) ItachiColors.DeepGold else ItachiColors.CyanBright,
+                        leadingIconContentColor = if (effectiveDeepFocus) ItachiColors.DeepGold else ItachiColors.CyanBright
                     )
                 )
                 AssistChip(
@@ -223,7 +229,7 @@ fun CockpitScreen(
         ) {
             OculusIris(
                 mode = effectiveVoiceMode,
-                deepFocus = deepFocus,
+                deepFocus = effectiveDeepFocus,
                 halted = halted,
                 voiceLevel = voiceState.level,
                 size = 136.dp,
@@ -263,8 +269,8 @@ fun CockpitScreen(
                         scene = Scene(
                             kind = "notice",
                             parts = listOf(
-                                ScenePart.Headline("ITACHI 0.9.0 安卓终审版已就绪", "全本地安全架构 · 已通过 Pro 级终审与加固"),
-                                ScenePart.Notice("点击上方全息虹膜即可语音对话（支持 Gemini Live 实时语音与系统原生语音），或点选下方自定义快捷工作流。", "quiet")
+                                ScenePart.Headline("ITACHI 0.9.0 安卓终审版已就绪", "全本地安全架构 · 零延迟智能路由 · Pro 级终审加固"),
+                                ScenePart.Notice("点击上方全息虹膜即可语音对话。日常口令本机 <1ms 直达，复杂分析自动切换金色深焦模式。", "quiet")
                             )
                         )
                     )
@@ -280,16 +286,30 @@ fun CockpitScreen(
                         color = if (turn.fromOwner) ItachiColors.Cyan.copy(alpha = 0.22f) else ItachiColors.GlassSurface,
                         border = BorderStroke(
                             1.dp,
-                            if (turn.fromOwner) ItachiColors.Cyan.copy(alpha = 0.55f) else ItachiColors.GlassBorder
+                            when {
+                                turn.fromOwner -> ItachiColors.Cyan.copy(alpha = 0.55f)
+                                turn.deep -> ItachiColors.DeepGold.copy(alpha = 0.55f)
+                                else -> ItachiColors.GlassBorder
+                            }
                         )
                     ) {
-                        Text(
-                            text = turn.text,
-                            color = ItachiColors.IceText,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            if (!turn.fromOwner && turn.deep) {
+                                Text(
+                                    text = "✦ 深焦推理",
+                                    color = ItachiColors.DeepGold,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(Modifier.height(2.dp))
+                            }
+                            Text(
+                                text = turn.text,
+                                color = ItachiColors.IceText,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                        }
                     }
                     if (turn.scene != null && turn.scene.kind != "notice") {
                         Spacer(Modifier.height(6.dp))

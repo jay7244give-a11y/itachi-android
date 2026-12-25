@@ -12,9 +12,11 @@ import com.itachi.android.core.guardian.GuardianService
 import com.itachi.android.core.guardian.Outcome
 import com.itachi.android.core.guardian.Risk
 import com.itachi.android.core.mind.AgendaItem
+import com.itachi.android.core.mind.DecisionRouter
 import com.itachi.android.core.mind.FactItem
 import com.itachi.android.core.mind.Intent
 import com.itachi.android.core.mind.IntentRouter
+import com.itachi.android.core.mind.RouteLane
 import com.itachi.android.core.mind.Scene
 import com.itachi.android.core.mind.ScenePart
 import com.itachi.android.core.mind.WhenParser
@@ -49,14 +51,17 @@ data class AssistantReply(
     val deep: Boolean = false,
     val approvalId: String? = null,
     val ms: Long = 0L,
-    val touchedPrivate: Boolean = false
+    val touchedPrivate: Boolean = false,
+    val routeReason: String = ""
 )
 
 data class StoredTurn(val id: Long, val fromOwner: Boolean, val text: String)
 
 /**
- * Hardened Assistant orchestrator (Pro Audit Fixes):
+ * Hardened Assistant orchestrator (Pro Audit Fixes + Zero-Latency DecisionRouter):
  * - Runs all DB/network/hands work on Dispatchers.IO (never blocks UI thread).
+ * - Uses deterministic <1ms sticky DecisionRouter (LOCAL_FAST / CLOUD_FAST / CLOUD_DEEP)
+ *   to avoid extra cellular RTT, protect KV/prompt caching, and auto-activate Deep Focus iris.
  * - Tags BOTH owner & ITACHI turns as `is_private = 1` whenever private intents/data are touched
  *   so private owner utterances NEVER leak into non-private cloud AI history.
  * - All Guardian argsJson use type-safe ItachiJson.obj (zero string interpolation).
@@ -78,13 +83,16 @@ class Assistant(
     private val onStep: (String) -> Unit = {},
     private val onScene: (Scene) -> Unit = {},
     private val onStopRequested: () -> Unit = {},
-    private val onStateChanged: () -> Unit = {}
+    private val onStateChanged: () -> Unit = {},
+    private val onAutoDeep: (Boolean) -> Unit = {}
 ) {
     private val turnLock = Mutex()
     private val undoLock = Any()
     private val undoStack = ArrayDeque<Pair<String, suspend () -> Outcome>>()
     private val resumeMap = ConcurrentHashMap<String, suspend (String) -> Outcome>()
     @Volatile private var lastPendingApproval: String = ""
+    @Volatile private var lastCloudLane: RouteLane? = null
+    @Volatile private var lastCloudLaneAtMs: Long = 0L
 
     private val privateIntentNames = setOf(
         "agenda", "issues", "task.add", "task.done", "task.start", "video.new",
@@ -95,29 +103,61 @@ class Assistant(
         withContext(Dispatchers.IO) {
             val start = System.currentTimeMillis()
             val lang = IntentRouter.detectLang(text)
-            val intent = IntentRouter.route(text)
+            val autoDeepEnabled = settings.flag("router.auto_deep", true)
+            val decision = DecisionRouter.decide(
+                rawText = text,
+                manualDeep = deepRequested,
+                autoDeepEnabled = autoDeepEnabled,
+                lastCloudLane = lastCloudLane,
+                lastCloudLaneAtMs = lastCloudLaneAtMs,
+                nowMs = clock.nowMs()
+            )
+            val intent = decision.intent
 
             // Stop never waits for the turn lock and triggers real voice/action stop.
             if (intent?.name == "stop") {
                 onStopRequested()
+                onAutoDeep(false)
                 onMood("idle")
-                return@withContext AssistantReply("已停止当前播报与思考。", null, lang, "stop", ms = System.currentTimeMillis() - start)
+                return@withContext AssistantReply(
+                    "已停止当前播报与思考。",
+                    null,
+                    lang,
+                    "stop",
+                    ms = System.currentTimeMillis() - start,
+                    routeReason = decision.reason
+                )
             }
 
             turnLock.withLock {
                 onMood("thinking")
+                if (decision.lane == RouteLane.CLOUD_DEEP) {
+                    onAutoDeep(true)
+                    onStep("智能路由：${decision.reason}")
+                } else {
+                    onAutoDeep(false)
+                }
                 val ownerIsPrivateUpfront = intent?.name in privateIntentNames
                 val ownerTurnId = recordTurn("owner", text, lang, via, isPrivate = ownerIsPrivateUpfront)
                 try {
-                    val reply = if (intent != null && !deepRequested) {
-                        handleFast(intent, text, via)
-                    } else {
-                        handleDeep(text, lang, deepRequested)
+                    val reply = when (decision.lane) {
+                        RouteLane.LOCAL_FAST -> handleFast(intent!!, text, via)
+                        RouteLane.CLOUD_FAST -> {
+                            lastCloudLane = RouteLane.CLOUD_FAST
+                            lastCloudLaneAtMs = clock.nowMs()
+                            handleDeep(text, lang, deep = false)
+                        }
+                        RouteLane.CLOUD_DEEP -> {
+                            lastCloudLane = RouteLane.CLOUD_DEEP
+                            lastCloudLaneAtMs = clock.nowMs()
+                            handleDeep(text, lang, deep = true)
+                        }
                     }
                     val finalReply = reply.copy(
                         ms = System.currentTimeMillis() - start,
                         lang = lang,
-                        intent = reply.intent.ifBlank { intent?.name ?: "deep" }
+                        intent = reply.intent.ifBlank { intent?.name ?: "deep" },
+                        routeReason = decision.reason
                     )
                     // Pro Audit Security Fix #2: if the turn touched private data, retroactively mark owner's turn private too!
                     if (finalReply.touchedPrivate && !ownerIsPrivateUpfront && ownerTurnId > 0L) {
@@ -130,6 +170,7 @@ class Assistant(
                 } catch (e: Exception) {
                     AssistantReply("执行异常：${e.message ?: "未知错误"}", ok = false, lang = lang, ms = System.currentTimeMillis() - start)
                 } finally {
+                    onAutoDeep(false)
                     onMood("idle")
                 }
             }
@@ -448,8 +489,17 @@ class Assistant(
             "status" -> {
                 val brokenSeq = guardian.verifyLedger()
                 val totalCount = guardian.ledgerCount()
+                val fastModel = cloudMind.modelFor(cloudMind.chosen, deep = false)
+                val deepModel = cloudMind.deepModelFor(cloudMind.chosen)
+                val modelDesc = if (deepModel.isNotBlank() && deepModel != fastModel) {
+                    "${cloudMind.chosen.name} (Fast: $fastModel / Deep: $deepModel)"
+                } else {
+                    "${cloudMind.chosen.name} ($fastModel)"
+                }
+                val autoDeepOn = settings.flag("router.auto_deep", true)
                 val items = listOf(
-                    FactItem("AI 引擎", if (cloudMind.isAvailable) "${cloudMind.chosen.name} (${cloudMind.modelFor(cloudMind.chosen)})" else "未配置 / 不可用"),
+                    FactItem("AI 引擎", if (cloudMind.isAvailable) modelDesc else "未配置 / 不可用"),
+                    FactItem("智能路由", if (autoDeepOn) "零延迟本地粘性路由（自动深焦已开启）" else "仅本机快车道 + 手动深焦"),
                     FactItem("隐私闸门", if (cloudMind.isPrivate) "已授权在线 AI 查看私密内容" else "严格隔离（私密数据仅留本机）"),
                     FactItem("无障碍操控", if (hands.isAccessibilityReady()) "已启用" else "未启用"),
                     FactItem("紧急停止", if (guardian.isHalted) "已激活（写操作冻结）" else "正常运行"),
