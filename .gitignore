@@ -11,4 +11,5 @@ captures/
 *.jks
 *.keystore
 ITACHI-*.apk
+*.idsig
 .kotlin/

@@ -67,13 +67,43 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     private val pendingSharedText = mutableStateOf<String?>(null)
 
+    private val speechFallbackLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val heard = result.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull().orEmpty()
+            (application as ItachiApp).container.voice.submitRecognizedText(heard)
+        } else {
+            (application as ItachiApp).container.voice.stopAll()
+        }
+    }
+
+    private fun launchSystemSpeechFallback() {
+        val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, java.util.Locale.getDefault().toLanguageTag())
+            putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "请对 ITACHI 说话…")
+        }
+        runCatching {
+            speechFallbackLauncher.launch(intent)
+        }.onFailure {
+            Toast.makeText(
+                this,
+                "本机未找到系统语音识别组件（请在系统设置启用 Google 语音服务或输入法语音，或配置 Gemini Key 开启实时语音）",
+                Toast.LENGTH_LONG
+            ).show()
+            (application as ItachiApp).container.voice.stopAll()
+        }
+    }
+
     private val micPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            (application as ItachiApp).container.voice.toggleListening()
+            (application as ItachiApp).container.voice.toggleListening { launchSystemSpeechFallback() }
         } else {
-            Toast.makeText(this, "需要麦克风权限才能语音对话", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "需要麦克风权限才能语音对话（可在系统应用权限中开启）", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -255,7 +285,8 @@ class MainActivity : ComponentActivity() {
                                     if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                                         micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                     }
-                                }
+                                },
+                                onLaunchSystemSpeech = { launchSystemSpeechFallback() }
                             )
                             1 -> TasksScreen(container)
                             2 -> MemoryScreen(container)

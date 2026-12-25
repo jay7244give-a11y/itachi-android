@@ -112,7 +112,8 @@ class ItachiContainer(app: Application) {
         onScene = { _latestScene.value = it },
         onStopRequested = { voice.stopAll() },
         onStateChanged = { refreshReactiveState() },
-        onAutoDeep = { _autoDeepActive.value = it }
+        onAutoDeep = { _autoDeepActive.value = it },
+        localLlama = localLlama
     )
 
     val voice: AndroidVoiceEngine = AndroidVoiceEngine(

@@ -137,7 +137,7 @@ class AndroidVoiceEngine(
     fun canUseGeminiLive(): Boolean =
         settings.flag("voice.gemini_live", true) && secrets.has("gemini")
 
-    fun toggleListening(): Boolean {
+    fun toggleListening(onSystemSpeechFallback: (() -> Unit)? = null): Boolean {
         if (_state.value.mode != VoiceMode.IDLE || _state.value.liveConnected) {
             stopAll()
             return true
@@ -149,9 +149,25 @@ class AndroidVoiceEngine(
         if (canUseGeminiLive()) {
             startGeminiLive()
         } else {
-            startNativeListening()
+            startNativeListening(onSystemSpeechFallback)
         }
         return true
+    }
+
+    fun submitRecognizedText(heard: String) {
+        val clean = heard.trim()
+        if (clean.isBlank()) {
+            _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f, caption = "未识别到语音内容")
+            return
+        }
+        onVoiceTurn(true, clean, null)
+        _state.value = _state.value.copy(mode = VoiceMode.THINKING, caption = clean, level = 0f)
+        scope.launch {
+            val reply = runCatching { onTranscriptReady(clean) }
+                .getOrElse { AssistantReply("出错：${it.message}", ok = false) }
+            onVoiceTurn(false, reply.text, reply.scene)
+            speakNative(reply.text)
+        }
     }
 
     fun speakNative(text: String) {
@@ -159,7 +175,17 @@ class AndroidVoiceEngine(
         val clean = text.take(400)
         mainHandler.post {
             _state.value = _state.value.copy(mode = VoiceMode.SPEAKING, caption = clean)
-            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "itachi_tts_${System.currentTimeMillis()}")
+            val engine = tts
+            if (engine == null) {
+                _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
+                return@post
+            }
+            val rc = runCatching {
+                engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "itachi_tts_${System.currentTimeMillis()}")
+            }.getOrDefault(TextToSpeech.ERROR)
+            if (rc != TextToSpeech.SUCCESS) {
+                _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
+            }
         }
     }
 
@@ -193,24 +219,39 @@ class AndroidVoiceEngine(
 
     // -------------------- Native Android STT --------------------
 
-    private fun startNativeListening() {
+    private fun startNativeListening(onSystemSpeechFallback: (() -> Unit)? = null) {
         mainHandler.post {
             if (!hasMicPermission()) {
                 _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "缺少麦克风权限。")
                 return@post
             }
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "此设备未安装系统语音识别服务。")
+                if (onSystemSpeechFallback != null) {
+                    _state.value = _state.value.copy(mode = VoiceMode.LISTENING, caption = "正在拉起系统语音输入…")
+                    onSystemSpeechFallback()
+                } else {
+                    _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "未检测到系统语音识别服务，请在系统设置开启语音输入。")
+                }
                 return@post
             }
-            tts?.stop()
-            recognizer?.destroy()
-            val sr = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+            runCatching { tts?.stop() }
+            runCatching { recognizer?.destroy() }
+            val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context.applicationContext) }.getOrNull()
+            if (sr == null) {
+                if (onSystemSpeechFallback != null) {
+                    onSystemSpeechFallback()
+                } else {
+                    _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "无法初始化系统语音识别器。")
+                }
+                return@post
+            }
             recognizer = sr
-            _state.value = VoiceUiState(mode = VoiceMode.LISTENING, engineLabel = "系统原生语音", caption = "正在聆听…")
+            _state.value = VoiceUiState(mode = VoiceMode.LISTENING, engineLabel = "系统原生语音", caption = "正在聆听，请说话…")
 
             sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onReadyForSpeech(params: Bundle?) {
+                    _state.value = _state.value.copy(mode = VoiceMode.LISTENING, caption = "麦克风已就绪，请说话…")
+                }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {
                     val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
@@ -218,25 +259,29 @@ class AndroidVoiceEngine(
                 }
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
-                    _state.value = _state.value.copy(mode = VoiceMode.THINKING, level = 0f)
+                    _state.value = _state.value.copy(mode = VoiceMode.THINKING, level = 0f, caption = "正在识别语音…")
                 }
                 override fun onError(error: Int) {
-                    _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f, caption = "未识别到语音（错误码 $error）")
+                    val shouldFallback = error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    if (shouldFallback && onSystemSpeechFallback != null) {
+                        _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f, caption = "正在切换系统语音弹窗…")
+                        onSystemSpeechFallback()
+                        return
+                    }
+                    val reason = when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH -> "未听清内容，请重试"
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未检测到说话声"
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "系统语音服务需要网络或离线语音包"
+                        SpeechRecognizer.ERROR_AUDIO -> "麦克风被占用或录音失败"
+                        else -> "语音服务错误码 $error"
+                    }
+                    _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f, caption = reason)
                 }
                 override fun onResults(results: Bundle?) {
                     val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                    if (heard.isBlank()) {
-                        _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
-                        return
-                    }
-                    onVoiceTurn(true, heard, null)
-                    _state.value = _state.value.copy(mode = VoiceMode.THINKING, caption = heard, level = 0f)
-                    scope.launch {
-                        val reply = runCatching { onTranscriptReady(heard) }
-                            .getOrElse { AssistantReply("出错：${it.message}", ok = false) }
-                        onVoiceTurn(false, reply.text, reply.scene)
-                        speakNative(reply.text)
-                    }
+                    submitRecognizedText(heard)
                 }
                 override fun onPartialResults(partialResults: Bundle?) {
                     val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
@@ -250,7 +295,14 @@ class AndroidVoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             }
-            sr.startListening(intent)
+            val started = runCatching { sr.startListening(intent); true }.getOrDefault(false)
+            if (!started) {
+                if (onSystemSpeechFallback != null) {
+                    onSystemSpeechFallback()
+                } else {
+                    _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "启动语音监听失败，请重试。")
+                }
+            }
         }
     }
 

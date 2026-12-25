@@ -68,13 +68,15 @@ import kotlinx.coroutines.launch
 @Composable
 fun CockpitScreen(
     container: ItachiContainer,
-    onRequestMicPermission: () -> Unit
+    onRequestMicPermission: () -> Unit,
+    onLaunchSystemSpeech: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val voiceState by container.voice.state.collectAsState()
     val mood by container.mood.collectAsState()
     val stepLabel by container.stepLabel.collectAsState()
     val autoDeepActive by container.autoDeepActive.collectAsState()
+    val llamaState by container.localLlama.state.collectAsState()
     val turns by container.turns.collectAsState()
     val halted by container.halted.collectAsState()
     val pendingApprovals by container.pendingApprovals.collectAsState()
@@ -110,7 +112,7 @@ fun CockpitScreen(
             return
         }
         CueSynth.playAsync(CueSynth.Cue.WAKE)
-        container.voice.toggleListening()
+        container.voice.toggleListening(onSystemSpeechFallback = onLaunchSystemSpeech)
     }
 
     val effectiveVoiceMode = when {
@@ -172,12 +174,14 @@ fun CockpitScreen(
                     when {
                         halted -> "紧急停止已激活"
                         stepLabel.isNotBlank() -> stepLabel
-                        voiceState.caption.isNotBlank() -> voiceState.caption.take(36)
+                        voiceState.caption.isNotBlank() -> voiceState.caption.take(40)
+                        llamaState.loadedModelId.isNotBlank() -> "${voiceState.engineLabel} · 端侧离线运行中"
                         else -> "${voiceState.engineLabel} · ${if (effectiveDeepFocus) "金色深焦推理" else "智能路由就绪"}"
                     },
                     color = when {
                         halted -> ItachiColors.AlertRed
                         autoDeepActive -> ItachiColors.DeepGold
+                        llamaState.loadedModelId.isNotBlank() && voiceState.caption.isBlank() && stepLabel.isBlank() -> ItachiColors.GoodGreen
                         else -> ItachiColors.MutedText
                     },
                     fontSize = 11.sp
@@ -269,8 +273,8 @@ fun CockpitScreen(
                         scene = Scene(
                             kind = "notice",
                             parts = listOf(
-                                ScenePart.Headline("ITACHI 0.9.0 安卓终审版已就绪", "全本地安全架构 · 零延迟智能路由 · Pro 级终审加固"),
-                                ScenePart.Notice("点击上方全息虹膜即可语音对话。日常口令本机 <1ms 直达，复杂分析自动切换金色深焦模式。", "quiet")
+                                ScenePart.Headline("ITACHI ${com.itachi.android.BuildConfig.VERSION_NAME} 已就绪", "全本地安全架构 · llama.cpp 端侧引擎 · 零延迟智能路由"),
+                                ScenePart.Notice("点击上方全息虹膜或右下麦克风即可语音对话。日常口令本机 <1ms 直达，复杂分析自动切换金色深焦模式。", "quiet")
                             )
                         )
                     )

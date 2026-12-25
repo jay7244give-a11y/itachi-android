@@ -134,17 +134,17 @@ fun OculusIris(
             val cx = this.size.width / 2f
             val cy = this.size.height / 2f
             val center = Offset(cx, cy)
-            val baseR = minOf(cx, cy) * 0.84f
+            val baseR = minOf(cx, cy) * 0.78f
             val irisR = baseR * 0.60f
 
-            // Ambient outer halo
+            // Ambient outer halo (kept strictly inside Canvas bounds to avoid square edge clipping)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(accent.copy(alpha = 0.28f + levelAnim * 0.2f), Color.Transparent),
                     center = center,
-                    radius = baseR * 1.2f * pulse
+                    radius = (baseR * 1.18f * pulse).coerceAtMost(minOf(cx, cy))
                 ),
-                radius = baseR * 1.2f,
+                radius = minOf(cx, cy),
                 center = center
             )
 

@@ -84,7 +84,8 @@ class Assistant(
     private val onScene: (Scene) -> Unit = {},
     private val onStopRequested: () -> Unit = {},
     private val onStateChanged: () -> Unit = {},
-    private val onAutoDeep: (Boolean) -> Unit = {}
+    private val onAutoDeep: (Boolean) -> Unit = {},
+    private val localLlama: LocalLlamaMind? = null
 ) {
     private val turnLock = Mutex()
     private val undoLock = Any()
@@ -489,23 +490,45 @@ class Assistant(
             "status" -> {
                 val brokenSeq = guardian.verifyLedger()
                 val totalCount = guardian.ledgerCount()
+                val llamaSt = localLlama?.state?.value
+                val localDesc = when {
+                    localLlama?.isAvailable == true && !llamaSt?.loadedModelId.isNullOrBlank() ->
+                        "运行中：${llamaSt?.status?.removePrefix("端侧离线引擎已激活：")?.removePrefix("端侧离线就绪：")?.removePrefix("端侧离线运行中：") ?: llamaSt?.loadedModelId}"
+                    localLlama?.isAvailable == true ->
+                        "已就绪（首次对话自动载入：${llamaSt?.selectedModelId}）"
+                    llamaSt?.runtimeBundled == true ->
+                        "llama.cpp 内核就绪（未启用模型）"
+                    else -> "未启用"
+                }
                 val fastModel = cloudMind.modelFor(cloudMind.chosen, deep = false)
                 val deepModel = cloudMind.deepModelFor(cloudMind.chosen)
-                val modelDesc = if (deepModel.isNotBlank() && deepModel != fastModel) {
-                    "${cloudMind.chosen.name} (Fast: $fastModel / Deep: $deepModel)"
+                val cloudDesc = if (cloudMind.isAvailable) {
+                    if (deepModel.isNotBlank() && deepModel != fastModel) {
+                        "${cloudMind.chosen.name} (Fast: $fastModel / Deep: $deepModel)"
+                    } else {
+                        "${cloudMind.chosen.name} ($fastModel)"
+                    }
                 } else {
-                    "${cloudMind.chosen.name} ($fastModel)"
+                    if (localLlama?.isAvailable == true) "未配置（当前纯端侧离线运行）" else "未配置 / 不可用"
+                }
+                val activeSummary = when {
+                    localLlama?.isAvailable == true -> "端侧离线优先（$localDesc）"
+                    cloudMind.isAvailable -> cloudDesc
+                    else -> "未配置 / 不可用"
                 }
                 val autoDeepOn = settings.flag("router.auto_deep", true)
                 val items = listOf(
-                    FactItem("AI 引擎", if (cloudMind.isAvailable) modelDesc else "未配置 / 不可用"),
+                    FactItem("当前引擎", activeSummary),
+                    FactItem("端侧 GGUF", localDesc),
+                    FactItem("云端 AI", cloudDesc),
                     FactItem("智能路由", if (autoDeepOn) "零延迟本地粘性路由（自动深焦已开启）" else "仅本机快车道 + 手动深焦"),
                     FactItem("隐私闸门", if (cloudMind.isPrivate) "已授权在线 AI 查看私密内容" else "严格隔离（私密数据仅留本机）"),
                     FactItem("无障碍操控", if (hands.isAccessibilityReady()) "已启用" else "未启用"),
                     FactItem("紧急停止", if (guardian.isHalted) "已激活（写操作冻结）" else "正常运行"),
                     FactItem("防篡改账本", if (brokenSeq == null) "校验通过（共 $totalCount 条无篡改）" else "警告：第 $brokenSeq 条异常！")
                 )
-                AssistantReply("ITACHI 安卓核心运行正常，防篡改审计账本${if (brokenSeq == null) "完整（共 $totalCount 条）" else "异常"}。", Scene("knowledge", listOf(ScenePart.Headline("系统自检", "ITACHI 0.9.0 Android"), ScenePart.Facts(items))).checked(), intent = "status")
+                val ver = com.itachi.android.BuildConfig.VERSION_NAME
+                AssistantReply("ITACHI $ver 运行正常，当前引擎：$activeSummary；防篡改审计账本${if (brokenSeq == null) "完整（共 $totalCount 条）" else "异常"}。", Scene("knowledge", listOf(ScenePart.Headline("系统自检", "ITACHI $ver"), ScenePart.Facts(items))).checked(), intent = "status")
             }
             "help" -> {
                 val cmds = listOf(
@@ -528,6 +551,9 @@ class Assistant(
                 ok = false,
                 intent = "deep"
             )
+        }
+        if (localLlama?.isAvailable == true) {
+            onStep("端侧离线引擎正在思考…")
         }
         val run = RunState(text)
         var shownScene: Scene? = null
