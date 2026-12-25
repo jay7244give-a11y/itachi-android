@@ -4,6 +4,7 @@ A hardened, native **Kotlin + Jetpack Compose** Android port of [techgptoffical/
 
 ## Key Features
 - **Holographic Cockpit & MIT Deep Focus Oculus**: 60 FPS animated iris with AGSL `RuntimeShader` (Android 13+) / Canvas fallback, featuring the MIT-licensed golden 12-line Deep Focus lattice.
+- **Zero-Latency Sticky DecisionRouter (`< 1 ms`)**: Deterministic on-device 3-lane router (`LOCAL_FAST` / `CLOUD_FAST` / `CLOUD_DEEP`) with natural colloquial mobile voice fast-paths, 3-minute sticky phase continuity (preserving KV/prompt caching without extra cellular RTT or RAM), automatic golden Deep Focus iris activation, and optional Fast/Deep dual-model selection per provider.
 - **Guardian Security Engine**: 43-capability risk taxonomy, one-time SHA-256 argument-bound approvals, instant Emergency Stop, SQLite append-only triggers, and `AndroidKeyStore` HMAC-SHA256 hash-chained audit ledger with signed JSONL export.
 - **Multi-Provider BYOK AI + Privacy Gate**: Supports Gemini, OpenAI, Anthropic, OpenRouter, Groq, and Custom/Ollama (`127.0.0.1` / `[::1]`). When `cloud.private` is off, private tools and private user turns are strictly stripped from cloud requests.
 - **Dual-Mode Voice**: Hardened Gemini Live bidirectional audio WebSocket (`VOICE_COMMUNICATION` + OEM hardware AEC/NS) with automatic Android native `SpeechRecognizer` + `TextToSpeech` fallback.
