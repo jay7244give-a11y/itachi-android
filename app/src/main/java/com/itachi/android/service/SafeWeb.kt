@@ -90,7 +90,7 @@ object SafeWeb {
         require(uri.scheme == "https" || uri.scheme == "http") { "仅支持 http/https 网址。" }
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ITACHI-Android/0.9.0 (personal assistant)")
+            .header("User-Agent", "ITACHI-Android/${com.itachi.android.BuildConfig.VERSION_NAME}")
             .build()
         publicClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("网页返回 HTTP ${resp.code}")

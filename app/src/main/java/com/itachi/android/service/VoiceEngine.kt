@@ -152,6 +152,21 @@ class AndroidVoiceEngine(
         } else {
             null
         }
+        // Keep idle engineLabel synced immediately when Vosk finishes downloading/reloading or deleting.
+        voskStt?.let { engine ->
+            scope.launch {
+                engine.status.collect { st ->
+                    if (st.state == VoskSttState.RELEASED) return@collect
+                    val label = runCatching { resolveEngineLabel() }.getOrNull() ?: return@collect
+                    postOnMain {
+                        val cur = _state.value
+                        if (cur.mode == VoiceMode.IDLE && !cur.liveConnected && cur.engineLabel != label) {
+                            _state.value = cur.copy(engineLabel = label)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun postOnMain(block: () -> Unit) {
@@ -196,7 +211,7 @@ class AndroidVoiceEngine(
     }
 
     fun canUseGeminiLive(): Boolean =
-        settings.flag("voice.gemini_live", true) && secrets.has("gemini")
+        runCatching { settings.flag("voice.gemini_live", true) && secrets.has("gemini") }.getOrDefault(false)
 
     fun toggleListening(onSystemSpeechFallback: (() -> Unit)? = null): Boolean {
         val now = clockMs()
@@ -774,6 +789,10 @@ class AndroidVoiceEngine(
     fun release() {
         try {
             stopAll()
+        } catch (_: Throwable) {
+        }
+        try {
+            scope.coroutineContext[Job]?.cancel()
         } catch (_: Throwable) {
         }
         postOnMain {

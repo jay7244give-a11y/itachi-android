@@ -208,7 +208,7 @@ class OfflineModelManager(
         val url = "https://huggingface.co/api/models?search=$encoded&filter=gguf&sort=downloads&direction=-1&limit=10"
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ITACHI-Android/0.9.3")
+            .header("User-Agent", "ITACHI-Android/${com.itachi.android.BuildConfig.VERSION_NAME}")
             .apply { hfToken()?.let { header("Authorization", "Bearer $it") } }
             .build()
         SafeWeb.publicClient.newCall(req).execute().use { resp ->
@@ -238,7 +238,7 @@ class OfflineModelManager(
         val url = "https://huggingface.co/api/models/$repoId/tree/main"
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ITACHI-Android/0.9.3")
+            .header("User-Agent", "ITACHI-Android/${com.itachi.android.BuildConfig.VERSION_NAME}")
             .apply { hfToken()?.let { header("Authorization", "Bearer $it") } }
             .build()
         SafeWeb.publicClient.newCall(req).execute().use { resp ->
@@ -333,7 +333,7 @@ class OfflineModelManager(
             fun buildCall(offset: Long) = SafeWeb.publicClient.newCall(
                 Request.Builder()
                     .url(spec.url)
-                    .header("User-Agent", "ITACHI-Android/0.9.3")
+                    .header("User-Agent", "ITACHI-Android/${com.itachi.android.BuildConfig.VERSION_NAME}")
                     .apply {
                         if (offset > 0L) header("Range", "bytes=$offset-")
                         if (spec.url.startsWith("https://huggingface.co/")) {

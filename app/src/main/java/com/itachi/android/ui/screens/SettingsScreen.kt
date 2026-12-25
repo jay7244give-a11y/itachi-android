@@ -303,32 +303,116 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
                         )
                     }
                     val voskStatus by container.voskStt.status.collectAsState()
+                    val voskDlState by container.voskStt.downloadState.collectAsState()
                     val voskReady = voskStatus.state == com.itachi.android.service.VoskSttState.READY ||
                         voskStatus.state == com.itachi.android.service.VoskSttState.LISTENING
                     val voskLoading = voskStatus.state == com.itachi.android.service.VoskSttState.LOADING
-                    val voskDesc = when {
-                        voskReady -> "已就緒"
-                        voskLoading -> "正在載入模型…"
-                        else -> "未安裝模型（需放置於 files/vosk/vosk-model-small-cn-0.22）"
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text("Vosk 離線中文語音", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text(
-                                voskDesc,
-                                color = if (voskReady) ItachiColors.GoodGreen else ItachiColors.MutedText,
-                                fontSize = 11.sp
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { container.voskStt.loadModel() },
-                            enabled = !voskLoading
-                        ) {
-                            Text(if (voskLoading) "檢查中…" else "重新檢查模型", fontSize = 12.sp)
+                        Text("Vosk 離線中文語音", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+
+                        when (val dl = voskDlState) {
+                            is com.itachi.android.service.VoskDownloadState.Downloading -> {
+                                val dlMb = dl.downloadedBytes / (1024.0 * 1024.0)
+                                val totalLabel = if (dl.totalBytes > 0L) {
+                                    "%.1f MB".format(dl.totalBytes / (1024.0 * 1024.0))
+                                } else {
+                                    "~42 MB"
+                                }
+                                Text(
+                                    "正在下載中文語音包：${dl.progress}%（${"%.1f".format(dlMb)} / $totalLabel）",
+                                    color = ItachiColors.CyanBright,
+                                    fontSize = 11.sp
+                                )
+                                LinearProgressIndicator(
+                                    progress = { (dl.progress / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = ItachiColors.Cyan
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {},
+                                        enabled = false
+                                    ) {
+                                        Text("下載中 ${dl.progress}%", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(onClick = { container.voskStt.cancelDownload() }) {
+                                        Text("取消下載", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+
+                            is com.itachi.android.service.VoskDownloadState.Extracting -> {
+                                Text("正在解壓縮並初始化模型…", color = ItachiColors.DeepGold, fontSize = 11.sp)
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = ItachiColors.DeepGold
+                                )
+                            }
+
+                            is com.itachi.android.service.VoskDownloadState.Error -> {
+                                Text(dl.message, color = ItachiColors.AlertRed, fontSize = 11.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = { container.voskStt.downloadAndInstallModel() },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ItachiColors.Cyan,
+                                            contentColor = ItachiColors.Obsidian
+                                        )
+                                    ) {
+                                        Text("重試", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { container.voskStt.loadModel() },
+                                        enabled = !voskLoading
+                                    ) {
+                                        Text(if (voskLoading) "檢查中…" else "重新檢查模型", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+
+                            else -> {
+                                if (voskLoading) {
+                                    Text("正在解壓縮並初始化模型…", color = ItachiColors.DeepGold, fontSize = 11.sp)
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = ItachiColors.DeepGold
+                                    )
+                                } else if (voskReady || dl is com.itachi.android.service.VoskDownloadState.Ready) {
+                                    Text("● 離線中文語音已就緒", color = ItachiColors.GoodGreen, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(onClick = { container.voskStt.deleteModel() }) {
+                                            Text("刪除模型釋放空間", fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(onClick = { container.voskStt.loadModel() }) {
+                                            Text("重新檢查模型", fontSize = 12.sp)
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        "未安裝模型（需放置於 files/vosk/vosk-model-small-cn-0.22，或點擊下方一鍵下載）",
+                                        color = ItachiColors.MutedText,
+                                        fontSize = 11.sp
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { container.voskStt.downloadAndInstallModel() },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = ItachiColors.Cyan,
+                                                contentColor = ItachiColors.Obsidian
+                                            )
+                                        ) {
+                                            Text("一鍵下載中文語音包 (~42 MB)", fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(onClick = { container.voskStt.loadModel() }) {
+                                            Text("重新檢查模型", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

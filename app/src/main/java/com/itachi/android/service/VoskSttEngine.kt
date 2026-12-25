@@ -4,23 +4,34 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import com.itachi.android.BuildConfig
 import com.itachi.android.core.ItachiJson
 import com.itachi.android.core.str
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
 import kotlin.coroutines.resume
 
 enum class VoskSttState {
@@ -32,12 +43,123 @@ enum class VoskSttState {
     RELEASED
 }
 
+sealed class VoskDownloadState {
+    object Idle : VoskDownloadState()
+    data class Downloading(
+        val progress: Int,
+        val downloadedBytes: Long,
+        val totalBytes: Long
+    ) : VoskDownloadState()
+    object Extracting : VoskDownloadState()
+    object Ready : VoskDownloadState()
+    data class Error(val message: String) : VoskDownloadState()
+}
+
 data class VoskEngineStatus(
     val state: VoskSttState = VoskSttState.UNINITIALIZED,
     val runtimeBundled: Boolean = false,
     val modelPath: String = "",
     val message: String = "离线语音模型未加载"
 )
+
+/**
+ * Zip Slip-hardened archive extractor and model directory validator for Vosk `.zip` packs.
+ */
+object VoskZipExtractor {
+    private const val DEFAULT_MAX_BYTES = 512L * 1024L * 1024L
+    private const val DEFAULT_MAX_ENTRIES = 4096
+
+    /**
+     * Resolves a zip entry safely inside [destDir], rejecting path traversal (`..`), NUL bytes,
+     * absolute paths, or canonical paths escaping [destDir].
+     */
+    fun resolveSafeEntryFile(destDir: File, entryName: String): File {
+        if (entryName.isBlank() || entryName.indexOf('\u0000') >= 0) {
+            throw SecurityException("Zip Slip 防護：無效的壓縮檔條目名稱")
+        }
+        if (entryName.startsWith("/") || entryName.startsWith("\\")) {
+            throw SecurityException("Zip Slip 防護：拒絕絕對路徑條目：$entryName")
+        }
+        val destCanonical = destDir.canonicalFile
+        val destPrefix = destCanonical.path + File.separator
+        val candidate = File(destCanonical, entryName)
+        val candidateCanonical = candidate.canonicalFile
+        if (candidateCanonical.path != destCanonical.path && !candidateCanonical.path.startsWith(destPrefix)) {
+            throw SecurityException("Zip Slip 防護：偵測到路徑穿越攻擊：$entryName")
+        }
+        return candidateCanonical
+    }
+
+    /**
+     * Extracts [zipFile] into [destDir] while enforcing Zip Slip canonical-path checks,
+     * entry-count limits, and total uncompressed byte limits.
+     */
+    fun extractSafely(
+        zipFile: File,
+        destDir: File,
+        maxTotalBytes: Long = DEFAULT_MAX_BYTES,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        isCancelled: () -> Boolean = { false }
+    ) {
+        if (!destDir.exists() && !destDir.mkdirs()) {
+            throw IllegalStateException("無法建立解壓縮暫存目錄：${destDir.absolutePath}")
+        }
+        var entryCount = 0
+        var totalWritten = 0L
+        val buffer = ByteArray(16 * 1024)
+
+        ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (isCancelled()) throw CancellationException("已取消解壓縮")
+                entryCount++
+                if (entryCount > maxEntries) {
+                    throw SecurityException("壓縮檔條目數量超過安全上限（$maxEntries）")
+                }
+                val outFile = resolveSafeEntryFile(destDir, entry.name)
+                if (entry.isDirectory) {
+                    if (!outFile.exists() && !outFile.mkdirs()) {
+                        throw IllegalStateException("無法建立目錄：${outFile.absolutePath}")
+                    }
+                } else {
+                    val parent = outFile.parentFile
+                    if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                        throw IllegalStateException("無法建立父目錄：${parent.absolutePath}")
+                    }
+                    FileOutputStream(outFile).use { fos ->
+                        var read = zis.read(buffer)
+                        while (read > 0) {
+                            if (isCancelled()) throw CancellationException("已取消解壓縮")
+                            totalWritten += read
+                            if (totalWritten > maxTotalBytes) {
+                                throw SecurityException("解壓縮總大小超過安全上限（${maxTotalBytes / (1024 * 1024)} MB）")
+                            }
+                            fos.write(buffer, 0, read)
+                            read = zis.read(buffer)
+                        }
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+    }
+
+    fun hasCriticalModelFiles(dir: File?): Boolean {
+        if (dir == null || !dir.isDirectory) return false
+        return File(dir, "conf/mfcc.conf").isFile || File(dir, "am/final.mdl").isFile
+    }
+
+    /**
+     * Locates the unpacked Vosk model root either directly at [extractDir] or inside a single
+     * nested folder (standard layout of `vosk-model-small-cn-0.22.zip`).
+     */
+    fun findModelRoot(extractDir: File): File? {
+        if (hasCriticalModelFiles(extractDir)) return extractDir
+        val children = extractDir.listFiles()?.filter { it.isDirectory }.orEmpty()
+        return children.firstOrNull { hasCriticalModelFiles(it) }
+    }
+}
 
 /**
  * Callback bridge for Vosk streaming recognition events.
@@ -303,6 +425,7 @@ class VoskSttEngine(
 ) {
     companion object {
         const val DEFAULT_MODEL_NAME = "vosk-model-small-cn-0.22"
+        const val DEFAULT_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip"
         const val SAMPLE_RATE_HZ = 16000.0f
         private const val MODELS_SUBDIR = "vosk"
         private val MODEL_MARKERS = listOf("conf", "am", "graph", "ivector", "final.mdl")
@@ -320,6 +443,14 @@ class VoskSttEngine(
         updateStatus(VoskSttState.ERROR, message = "离线语音引擎异常：${err.message ?: "未知错误"}")
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + errHandler)
+    private val downloadHttpClient: OkHttpClient by lazy {
+        SafeWeb.publicClient.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     private val _status = MutableStateFlow(
         VoskEngineStatus(
@@ -330,10 +461,15 @@ class VoskSttEngine(
     )
     val status: StateFlow<VoskEngineStatus> = _status.asStateFlow()
 
+    private val _downloadState = MutableStateFlow<VoskDownloadState>(VoskDownloadState.Idle)
+    val downloadState: StateFlow<VoskDownloadState> = _downloadState.asStateFlow()
+
     @Volatile private var modelHandle: Any? = null
     @Volatile private var recognizerHandle: Any? = null
     @Volatile private var speechServiceHandle: Any? = null
     @Volatile private var activeModelPath: String = ""
+    @Volatile private var activeDownloadJob: Job? = null
+    @Volatile private var activeDownloadCall: Call? = null
 
     fun defaultModelDir(): File? {
         val ctx = context ?: return null
@@ -599,21 +735,225 @@ class VoskSttEngine(
     }
 
     /**
+     * Downloads `vosk-model-small-cn-0.22.zip` on Dispatchers.IO to a `.part` temp file,
+     * atomically renames to `.zip`, extracts safely with Zip Slip protection to `.tmp_extract`,
+     * validates critical model files (`conf/mfcc.conf` or `am/final.mdl`), swaps into
+     * `filesDir/vosk/vosk-model-small-cn-0.22`, and immediately reloads the model.
+     */
+    fun downloadAndInstallModel(
+        url: String = DEFAULT_MODEL_URL,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        val ctx = context
+        if (ctx == null) {
+            val msg = "缺少 Android Context，無法下載離線語音模型。"
+            _downloadState.value = VoskDownloadState.Error(msg)
+            safeCallback { onComplete(false, msg) }
+            return
+        }
+        synchronized(stateLock) {
+            if (_status.value.state == VoskSttState.RELEASED) {
+                val msg = "離線語音引擎已釋放，無法下載模型。"
+                _downloadState.value = VoskDownloadState.Error(msg)
+                safeCallback { onComplete(false, msg) }
+                return
+            }
+            if (activeDownloadJob?.isActive == true) {
+                return
+            }
+            _downloadState.value = VoskDownloadState.Downloading(progress = 0, downloadedBytes = 0L, totalBytes = -1L)
+        }
+
+        val job = scope.launch(Dispatchers.IO) {
+            val partFile = File(ctx.cacheDir, "$modelName.zip.part")
+            val zipFile = File(ctx.cacheDir, "$modelName.zip")
+            val voskRoot = File(ctx.filesDir, MODELS_SUBDIR)
+            val tmpExtract = File(voskRoot, ".tmp_extract")
+            val finalDir = File(voskRoot, modelName)
+            try {
+                // 1. Download to cacheDir/*.zip.part via OkHttp
+                if (partFile.exists()) partFile.delete()
+                if (zipFile.exists()) zipFile.delete()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "ITACHI-Android/${BuildConfig.VERSION_NAME}")
+                    .build()
+                val call = downloadHttpClient.newCall(req)
+                activeDownloadCall = call
+
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("伺服器回傳 HTTP ${resp.code}，無法下載語音包。")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("伺服器未回傳檔案內容。")
+                    val totalBytes = body.contentLength()
+                    var downloaded = 0L
+                    var lastReportBytes = 0L
+                    var lastReportPct = -1
+                    val buf = ByteArray(32 * 1024)
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(partFile).use { output ->
+                            var read = input.read(buf)
+                            while (read > 0) {
+                                if (!isActive) throw CancellationException("使用者取消下載")
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                val pct = if (totalBytes > 0L) {
+                                    ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                } else {
+                                    0
+                                }
+                                if (pct != lastReportPct || downloaded - lastReportBytes >= 131_072L) {
+                                    lastReportPct = pct
+                                    lastReportBytes = downloaded
+                                    _downloadState.value = VoskDownloadState.Downloading(pct, downloaded, totalBytes)
+                                }
+                                read = input.read(buf)
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    if (downloaded <= 0L || (totalBytes > 0L && downloaded != totalBytes)) {
+                        throw IllegalStateException("下載不完整（已下載 $downloaded / $totalBytes 位元組），請檢查網路後重試。")
+                    }
+                }
+                activeDownloadCall = null
+
+                if (!isActive) throw CancellationException("使用者取消下載")
+
+                // Only rename .part -> .zip after HTTP 2xx and complete write.
+                if (!partFile.renameTo(zipFile)) {
+                    partFile.copyTo(zipFile, overwrite = true)
+                    partFile.delete()
+                }
+
+                // 2. Safe extraction with Zip Slip protection into .tmp_extract
+                _downloadState.value = VoskDownloadState.Extracting
+                if (tmpExtract.exists()) tmpExtract.deleteRecursively()
+                tmpExtract.mkdirs()
+
+                VoskZipExtractor.extractSafely(
+                    zipFile = zipFile,
+                    destDir = tmpExtract,
+                    isCancelled = { !isActive }
+                )
+
+                val extractedRoot = VoskZipExtractor.findModelRoot(tmpExtract)
+                    ?: throw IllegalStateException("解壓縮內容不完整，未找到 conf/mfcc.conf 或 am/final.mdl。")
+
+                // 3. Atomically replace filesDir/vosk/vosk-model-small-cn-0.22 and delete temp zip
+                synchronized(stateLock) {
+                    unloadModelOnlyLocked()
+                }
+                replaceDirectoryAtomically(extractedRoot, finalDir)
+                tmpExtract.deleteRecursively()
+                zipFile.delete()
+                partFile.delete()
+
+                // 4. Reload model immediately so isModelReady() becomes true without app restart
+                val reloadRes = loadModelSync(finalDir)
+                reloadRes.fold(
+                    onSuccess = {
+                        _downloadState.value = VoskDownloadState.Ready
+                        safeCallback { onComplete(true, "離線中文語音模型已就緒") }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "模型解壓完成但載入失敗"
+                        _downloadState.value = VoskDownloadState.Error(msg)
+                        safeCallback { onComplete(false, msg) }
+                    }
+                )
+            } catch (_: CancellationException) {
+                partFile.delete()
+                zipFile.delete()
+                tmpExtract.deleteRecursively()
+                _downloadState.value = if (isModelReady()) VoskDownloadState.Ready else VoskDownloadState.Idle
+                safeCallback { onComplete(false, "已取消下載") }
+            } catch (t: Throwable) {
+                partFile.delete()
+                zipFile.delete()
+                tmpExtract.deleteRecursively()
+                val msg = "下載或安裝失敗：${t.message ?: t.javaClass.simpleName}"
+                _downloadState.value = VoskDownloadState.Error(msg)
+                safeCallback { onComplete(false, msg) }
+            } finally {
+                activeDownloadCall = null
+            }
+        }
+        activeDownloadJob = job
+    }
+
+    /**
+     * Cancels an active download/extraction job safely and cleans up temporary files.
+     */
+    fun cancelDownload() {
+        try {
+            activeDownloadCall?.cancel()
+        } catch (_: Throwable) {
+        }
+        activeDownloadCall = null
+        try {
+            activeDownloadJob?.cancel()
+        } catch (_: Throwable) {
+        }
+        activeDownloadJob = null
+        val ready = isModelReady()
+        _downloadState.value = if (ready) VoskDownloadState.Ready else VoskDownloadState.Idle
+    }
+
+    /**
+     * Unloads native model resources and deletes the installed offline Vosk model (~42 MB).
+     */
+    fun deleteModel(onComplete: ((Boolean, String) -> Unit)? = null) {
+        cancelDownload()
+        scope.launch(Dispatchers.IO) {
+            try {
+                synchronized(stateLock) {
+                    unloadModelOnlyLocked()
+                    if (_status.value.state != VoskSttState.RELEASED) {
+                        updateStatusLocked(VoskSttState.UNINITIALIZED, "", "已刪除離線語音模型")
+                    }
+                }
+                defaultModelDir()?.let { dir ->
+                    if (dir.exists()) dir.deleteRecursively()
+                }
+                context?.getExternalFilesDir(null)?.let { ext ->
+                    val extDir = File(File(ext, MODELS_SUBDIR), modelName)
+                    if (extDir.exists()) extDir.deleteRecursively()
+                }
+                context?.cacheDir?.let { cache ->
+                    File(cache, "$modelName.zip.part").delete()
+                    File(cache, "$modelName.zip").delete()
+                }
+                _downloadState.value = VoskDownloadState.Idle
+                safeCallback { onComplete?.invoke(true, "已刪除離線中文語音模型並釋放空間") }
+            } catch (t: Throwable) {
+                val msg = "刪除模型失敗：${t.message ?: t.javaClass.simpleName}"
+                _downloadState.value = VoskDownloadState.Error(msg)
+                safeCallback { onComplete?.invoke(false, msg) }
+            }
+        }
+    }
+
+    /**
      * Releases all native resources (SpeechService, Recognizer, Model) and marks the engine RELEASED.
      */
     fun release() {
         try {
+            activeDownloadCall?.cancel()
+        } catch (_: Throwable) {
+        }
+        activeDownloadCall = null
+        try {
+            activeDownloadJob?.cancel()
+        } catch (_: Throwable) {
+        }
+        activeDownloadJob = null
+        try {
             synchronized(stateLock) {
-                tearDownSessionLocked()
-                val m = modelHandle
-                modelHandle = null
-                activeModelPath = ""
-                if (m != null) {
-                    try {
-                        backend.closeModel(m)
-                    } catch (_: Throwable) {
-                    }
-                }
+                unloadModelOnlyLocked()
                 updateStatusLocked(VoskSttState.RELEASED, "", "离线语音引擎已释放")
             }
         } catch (_: Throwable) {
@@ -622,6 +962,36 @@ class VoskSttEngine(
             scope.cancel()
         } catch (_: Throwable) {
         }
+    }
+
+    private fun unloadModelOnlyLocked() {
+        tearDownSessionLocked()
+        val m = modelHandle
+        modelHandle = null
+        activeModelPath = ""
+        if (m != null) {
+            try {
+                backend.closeModel(m)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun replaceDirectoryAtomically(sourceDir: File, targetDir: File) {
+        targetDir.parentFile?.mkdirs()
+        val backupDir = File(targetDir.parentFile, ".old_${targetDir.name}")
+        if (backupDir.exists()) backupDir.deleteRecursively()
+        if (targetDir.exists()) {
+            if (!targetDir.renameTo(backupDir)) {
+                targetDir.deleteRecursively()
+            }
+        }
+        val renamed = sourceDir.renameTo(targetDir)
+        if (!renamed) {
+            sourceDir.copyRecursively(targetDir, overwrite = true)
+            sourceDir.deleteRecursively()
+        }
+        if (backupDir.exists()) backupDir.deleteRecursively()
     }
 
     private fun tearDownSessionLocked() {
@@ -665,6 +1035,7 @@ class VoskSttEngine(
             }
         }
         updateStatusLocked(VoskSttState.READY, path, "离线语音模型已就绪")
+        _downloadState.value = VoskDownloadState.Ready
         Result.success(Unit)
     }
 

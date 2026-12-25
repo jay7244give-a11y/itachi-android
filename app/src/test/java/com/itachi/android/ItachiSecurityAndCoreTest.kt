@@ -570,4 +570,138 @@ class ItachiSecurityAndCoreTest {
         assertEquals("Qwen/Qwen2.5-7B-Instruct:fastest", cloud.modelFor(hf, deep = false))
         db.close()
     }
+
+    @Test
+    fun voskZipSlipProtectionAndSafeModelExtraction() {
+        val sandbox = java.nio.file.Files.createTempDirectory("vosk-zipslip-test").toFile()
+        try {
+            val destDir = java.io.File(sandbox, "extract").apply { mkdirs() }
+
+            // 1. Direct helper checks must reject traversal, absolute paths, and NUL bytes
+            val evilEntries = listOf("../evil.so", "vosk/../../etc/passwd", "/absolute/evil.txt", "bad\u0000name")
+            for (bad in evilEntries) {
+                var blocked = false
+                try {
+                    com.itachi.android.service.VoskZipExtractor.resolveSafeEntryFile(destDir, bad)
+                } catch (_: SecurityException) {
+                    blocked = true
+                }
+                assertTrue("Expected SecurityException for zip entry: $bad", blocked)
+            }
+
+            // 2. Malicious zip archive containing ../escape.txt must be aborted with zero files escaped
+            val evilZip = java.io.File(sandbox, "evil.zip")
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(evilZip)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("../escaped_evil.txt"))
+                zos.write("pwned".toByteArray())
+                zos.closeEntry()
+            }
+            var zipBlocked = false
+            try {
+                com.itachi.android.service.VoskZipExtractor.extractSafely(evilZip, destDir)
+            } catch (_: SecurityException) {
+                zipBlocked = true
+            }
+            assertTrue("Expected SecurityException while extracting Zip Slip archive", zipBlocked)
+            assertFalse(java.io.File(sandbox, "escaped_evil.txt").exists())
+
+            // 3. Valid Vosk zip archive extracts cleanly and locates nested model root (conf/mfcc.conf & am/final.mdl)
+            val goodZip = java.io.File(sandbox, "vosk-model-small-cn-0.22.zip")
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(goodZip)).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("vosk-model-small-cn-0.22/conf/mfcc.conf"))
+                zos.write("--sample-frequency=16000\n".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("vosk-model-small-cn-0.22/am/final.mdl"))
+                zos.write("mock-mdl".toByteArray())
+                zos.closeEntry()
+            }
+            val goodExtract = java.io.File(sandbox, "good_extract")
+            com.itachi.android.service.VoskZipExtractor.extractSafely(goodZip, goodExtract)
+            val modelRoot = com.itachi.android.service.VoskZipExtractor.findModelRoot(goodExtract)
+            assertNotNull(modelRoot)
+            assertEquals("vosk-model-small-cn-0.22", modelRoot!!.name)
+            assertTrue(com.itachi.android.service.VoskZipExtractor.hasCriticalModelFiles(modelRoot))
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun voskHotReloadActivatesInVoiceEngineWithoutRestart() = runTest {
+        val db = JvmSqlDriver()
+        val clock = FakeItachiClock(1_700_000_000_000L)
+        val events = EventLog(db, clock)
+        val settings = SettingsStore(db, events, clock)
+        val secrets = InMemorySecretsStore()
+        val usage = UsageTracker(db, settings, clock)
+        val tempDir = java.nio.file.Files.createTempDirectory("vosk-hotreload").toFile()
+
+        val startedLatch = java.util.concurrent.CountDownLatch(1)
+        val fakeBackend = object : com.itachi.android.service.VoskBackend {
+            override val isAvailable: Boolean = true
+            override fun loadModel(modelPath: String): Any = "MODEL:$modelPath"
+            override fun unpackFromAssets(
+                context: android.content.Context,
+                sourceAssetPath: String,
+                targetDirName: String,
+                onComplete: (Any) -> Unit,
+                onError: (Throwable) -> Unit
+            ) {}
+            override fun createRecognizer(model: Any, sampleRateHz: Float): Any = "REC"
+            override fun createSpeechService(recognizer: Any, sampleRateHz: Float): Any = "SVC"
+            override fun startListening(speechService: Any, listener: com.itachi.android.service.VoskSessionListener): Boolean {
+                startedLatch.countDown()
+                return true
+            }
+            override fun stopSpeechService(speechService: Any) {}
+            override fun shutdownSpeechService(speechService: Any) {}
+            override fun closeRecognizer(recognizer: Any) {}
+            override fun closeModel(model: Any) {}
+        }
+
+        val vosk = com.itachi.android.service.VoskSttEngine(
+            context = null,
+            backend = fakeBackend,
+            permissionChecker = { true }
+        )
+        var nativeFallbackHit = false
+        val nowMs = java.util.concurrent.atomic.AtomicLong(20_000L)
+        val voice = com.itachi.android.service.AndroidVoiceEngine(
+            context = null,
+            secrets = secrets,
+            settings = settings,
+            usage = usage,
+            onTranscriptReady = { com.itachi.android.service.AssistantReply("ok") },
+            onVoiceTurn = { _, _, _ -> },
+            liveToolsProvider = { emptyList() },
+            voskStt = vosk,
+            mainThreadRunner = { it() },
+            micPermissionChecker = { true },
+            nativeListeningDelegate = { _, _ -> nativeFallbackHit = true },
+            clockMs = { nowMs.get() }
+        )
+
+        try {
+            // Initially no model installed -> VoiceEngine reports native speech
+            assertFalse(vosk.isModelReady())
+            assertEquals("系统原生语音", voice.state.value.engineLabel)
+
+            // Simulate post-download model reload without recreating VoiceEngine
+            java.io.File(tempDir, "conf").mkdirs()
+            assertTrue(vosk.loadModelSync(customModelDir = tempDir).isSuccess)
+            assertTrue(vosk.isModelReady())
+
+            // Next tap on cockpit mic immediately chooses Vosk (no app restart needed)
+            assertTrue(voice.toggleListening())
+            assertTrue(startedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(nativeFallbackHit)
+            assertEquals("Vosk 離線中文", voice.state.value.engineLabel)
+            assertEquals("離線中文語音傾聽中…", voice.state.value.caption)
+        } finally {
+            voice.release()
+            vosk.release()
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
 }
