@@ -310,6 +310,12 @@ object IntentRouter {
         RegexOption.IGNORE_CASE
     )
 
+    private val politePrefix = Regex(
+        "^(?:(?:请|麻煩|麻烦|帮我|幫我|帮|幫|给我|給我|能不能|可以|顺便|順便|现在|現在)[\\s,，]*)+(?:把\\s*)?",
+        RegexOption.IGNORE_CASE
+    )
+    private val multiStepConnector = Regex("(?:然后|然後|并且|並且|接着|接著|再去|之后再|之後再|并帮|並幫|\\band then\\b)", RegexOption.IGNORE_CASE)
+
     fun detectLang(text: String): String {
         if (text.any { it in '\u4E00'..'\u9FFF' }) return "zh"
         if (text.any { it in '\u0900'..'\u097F' }) return "hi"
@@ -317,6 +323,11 @@ object IntentRouter {
     }
 
     fun stripWake(text: String): String = wakePrefix.replace(text, "").trim()
+
+    private fun stripPolite(text: String): String {
+        val stripped = politePrefix.replace(text, "").trim()
+        return stripped.ifBlank { text }
+    }
 
     fun route(rawText: String): Intent? {
         val t = stripWake(rawText)
@@ -341,6 +352,9 @@ object IntentRouter {
             return Intent("sum", lang, mapOf("shown" to expr, "value" to fmt))
         }
 
+        val isMultiStep = multiStepConnector.containsMatchIn(t)
+        val politeTrimmed = stripPolite(t)
+
         val rules: List<Pair<String, Regex>> = listOf(
             "stop" to Regex("^(stop|stop everything|abort|freeze|紧急停止|停止|停下|闭嘴|别说了)[.!！。]*$", RegexOption.IGNORE_CASE),
             "resume" to Regex("^(resume|continue working|恢复|继续工作|解除停止)[.!！。]*$", RegexOption.IGNORE_CASE),
@@ -363,30 +377,51 @@ object IntentRouter {
             "weather" to Regex("^(?:weather(?: in)?|what'?s the weather(?: in)?|天气|查(?:一下)?天气|(?<city1>[\\u4e00-\\u9fa5A-Za-z\\s]{2,20})(?:的)?天气)[\\s]*(?<city2>[\\u4e00-\\u9fa5A-Za-z\\s]{0,20})[?？]*$", RegexOption.IGNORE_CASE),
             "volume" to Regex(
                 "^(?:(?:turn |set )?volume\\s+(?<dir>up|down|mute|unmute|louder|quieter|quiet|soft|\\d+%?)|" +
-                    "(?:音量|声音)(?:调)?(?<dirZh>大|高|小|低|静音|调到\\d+%?)(?:一点|些)?|" +
-                    "(?<dirDown>太吵了|声音太吵了?|有点吵|太响了|声音轻(?:一)?点|声音小(?:一)?点|小声(?:一)?点|调小(?:一)?点|too loud|turn it down|quieter please)|" +
-                    "(?<dirUp>听不清|声音太小了?|太轻了|声音大(?:一)?点|大声(?:一)?点|调大(?:一)?点|too quiet|turn it up|louder please)|" +
-                    "(?<dirMute>静音|消音|mute(?: please)?))[.!！。]*$",
+                    "(?:音量|声音|聲音)(?:调|調)?(?<dirZh>大|高|小|低|静音|靜音|调到\\d+%?|調到\\d+%?)(?:一点|一點|些)?|" +
+                    "(?<dirDown>太吵了|声音太吵了?|有点吵|太响了|声音轻(?:一)?点|声音小(?:一)?点|小声(?:一)?点|调小(?:一)?点|關小(?:一)?點|关小(?:一)?点|too loud|turn it down|quieter please)|" +
+                    "(?<dirUp>听不清|声音太小了?|太轻了|声音大(?:一)?点|大声(?:一)?点|调大(?:一)?点|開大(?:一)?點|开大(?:一)?点|too quiet|turn it up|louder please)|" +
+                    "(?<dirMute>静音|靜音|消音|mute(?: please)?))[.!！。]*$",
                 RegexOption.IGNORE_CASE
             ),
-            "media" to Regex("^(?<op>pause|play|next|previous|暂停|继续播放|播放|下一首|上一首)(?: (?:music|video|song|playback|音乐|视频))?[.!！。]*$", RegexOption.IGNORE_CASE),
-            "screen.look" to Regex("^(?:what(?:'s| is) on (?:my )?screen|look at (?:the )?screen|看看屏幕上有什么|读取屏幕|查看当前屏幕)[?？.!！。]*$", RegexOption.IGNORE_CASE),
-            "click" to Regex("^(?:click|press|tap|点击|点一下|按下)(?: on)?(?: the)?\\s*(?<label>.+?)[.!！。]*$", RegexOption.IGNORE_CASE),
-            "scroll" to Regex("^(?:scroll|向上|向下|往上|往下)?\\s*(?<dir>up|down|上滑|下滑|向上滚动|向下滚动|往上滑|往下滑)[.!！。]*$", RegexOption.IGNORE_CASE),
-            "type" to Regex("^(?:type|输入)[\\s:：]+(?<text>.+)$", RegexOption.IGNORE_CASE),
-            "url.open" to Regex("^(?:open|visit|go to|打开网页|访问)\\s+(?<site>(?:https?://)?[\\w-]+(?:\\.[\\w-]+)+(?:/\\S*)?)[.!！。]*$", RegexOption.IGNORE_CASE),
-            "search" to Regex("^(?:search|google|搜索|搜一下|查一下)\\s+(?<q>.+)$", RegexOption.IGNORE_CASE),
-            "app.open" to Regex("^(?:open|launch|start|打开|启动)\\s*(?<app>[\\u4e00-\\u9fa5A-Za-z0-9_.+\\- ]{1,30})(?:\\s*(?:app|应用))?[.!！。]*$", RegexOption.IGNORE_CASE),
+            "media" to Regex("^(?<op>pause|play|next|previous|暂停|暫停|继续播放|繼續播放|播放|下一首|上一首)(?:\\s*(?:music|video|song|playback|音乐|音樂|视频|影片))?[.!！。]*$", RegexOption.IGNORE_CASE),
+            "device.nav" to Regex(
+                "^(?:(?<navBack>返回(?:上一页|上一頁)?|后退|後退|退回|go back|back)|" +
+                    "(?<navHome>返?回(?:到)?(?:桌面|主页|主頁|主屏|首页|首頁)|go home|home screen)|" +
+                    "(?<navRecents>最近任务|最近任務|多任务|多任務|切换应用|切換應用|recent apps|recents)|" +
+                    "(?<navLock>锁屏|鎖屏|锁定屏幕|鎖定螢幕|息屏|lock screen))[.!！。]*$",
+                RegexOption.IGNORE_CASE
+            ),
+            "screen.look" to Regex("^(?:what(?:'s| is) on (?:my )?screen|look at (?:the )?screen|看(?:一下|看)?(?:当前|當前)?(?:屏幕|螢幕)(?:上有什么|上有什麼)?|读取屏幕|讀取螢幕|查看(?:当前|當前)?(?:屏幕|螢幕))[?？.!！。]*$", RegexOption.IGNORE_CASE),
+            "click" to Regex("^(?:click|press|tap|点击|點擊|点一下|點一下|按一下|按下)(?: on)?(?: the)?\\s*(?<label>.+?)[.!！。]*$", RegexOption.IGNORE_CASE),
+            "scroll" to Regex("^(?:scroll|向上|向下|往上|往下)?\\s*(?<dir>up|down|上滑|下滑|向上滚动|向下滚动|向上滾動|向下滾動|往上滑|往下滑)[.!！。]*$", RegexOption.IGNORE_CASE),
+            "type" to Regex("^(?:type|输入|輸入)[\\s:：]+(?<text>.+)$", RegexOption.IGNORE_CASE),
+            "url.open" to Regex("^(?:open|visit|go to|打开网页|打開網頁|访问|訪問)\\s+(?<site>(?:https?://)?[\\w-]+(?:\\.[\\w-]+)+(?:/\\S*)?)[.!！。]*$", RegexOption.IGNORE_CASE),
+            "search" to Regex("^(?:search|google|搜索|搜尋|搜一下|查一下)\\s+(?<q>.+)$", RegexOption.IGNORE_CASE),
+            "app.open" to Regex("^(?:open|launch|start|打开|打開|启动|啟動|开启|開啟)(?:一下)?\\s*(?<app>[\\u4e00-\\u9fa5A-Za-z0-9_.+\\- ]{1,30})(?:\\s*(?:app|应用|應用|软件|軟體))?[.!！。]*$", RegexOption.IGNORE_CASE),
             "explain" to Regex("^(?:explain\\s+(?<t1>.+?)\\s+visually|可视化解释\\s*(?<t2>.+)|图解\\s*(?<t3>.+))$", RegexOption.IGNORE_CASE),
             "knowledge" to Regex("^(?:who (?:is|was)|what (?:is|are|was)|什么是|谁是|介绍一下)\\s*(?<topic>.+?)[?？.!！。]*$", RegexOption.IGNORE_CASE),
-            "status" to Regex("^(?:status|system status|系统状态|自检|状态)[?？.!！。]*$", RegexOption.IGNORE_CASE),
-            "help" to Regex("^(?:help|what can you do|帮助|你能做什么)[?？.!！。]*$", RegexOption.IGNORE_CASE)
+            "status" to Regex("^(?:status|system status|系统状态|系統狀態|系统自检|系統自檢|自检|自檢|状态|狀態)[?？.!！。]*$", RegexOption.IGNORE_CASE),
+            "help" to Regex("^(?:help|what can you do|帮助|幫助|你能做什么|你能做什麼)[?？.!！。]*$", RegexOption.IGNORE_CASE)
+        )
+
+        val politeFriendlyIntents = setOf(
+            "volume", "media", "device.nav", "screen.look", "click", "scroll",
+            "type", "url.open", "search", "app.open", "status", "weather", "time"
+        )
+        val singleStepOnlyIntents = setOf(
+            "volume", "media", "device.nav", "screen.look", "click", "scroll",
+            "type", "url.open", "search", "app.open"
         )
 
         for ((name, rx) in rules) {
-            val m = rx.matchEntire(t) ?: rx.find(t).takeIf { name in setOf("agenda", "issues") } ?: continue
+            if (isMultiStep && name in singleStepOnlyIntents) continue
+            val candidate = if (name in politeFriendlyIntents) politeTrimmed else t
+            val m = rx.matchEntire(t)
+                ?: (if (candidate != t) rx.matchEntire(candidate) else null)
+                ?: rx.find(t).takeIf { name in setOf("agenda", "issues") }
+                ?: continue
             val slots = mutableMapOf<String, String>()
-            for (g in listOf("about", "whenLead", "aboutLead", "title", "task", "topic", "city1", "city2", "dir", "dirZh", "dirDown", "dirUp", "dirMute", "op", "label", "text", "site", "q", "app", "t1", "t2", "t3")) {
+            for (g in listOf("about", "whenLead", "aboutLead", "title", "task", "topic", "city1", "city2", "dir", "dirZh", "dirDown", "dirUp", "dirMute", "op", "navBack", "navHome", "navRecents", "navLock", "label", "text", "site", "q", "app", "t1", "t2", "t3")) {
                 runCatching { m.groups[g]?.value?.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { slots[g] = it }
             }
             if (name == "remind" && slots["about"].isNullOrBlank()) {
@@ -398,6 +433,14 @@ object IntentRouter {
                     !slots["dirDown"].isNullOrBlank() -> slots["dir"] = "down"
                     !slots["dirUp"].isNullOrBlank() -> slots["dir"] = "up"
                     !slots["dirMute"].isNullOrBlank() -> slots["dir"] = "mute"
+                }
+            }
+            if (name == "device.nav") {
+                slots["action"] = when {
+                    !slots["navHome"].isNullOrBlank() -> "home"
+                    !slots["navRecents"].isNullOrBlank() -> "recents"
+                    !slots["navLock"].isNullOrBlank() -> "lock"
+                    else -> "back"
                 }
             }
             if (name == "explain") {

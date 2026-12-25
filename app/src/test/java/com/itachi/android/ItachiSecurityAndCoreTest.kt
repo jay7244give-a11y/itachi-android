@@ -40,6 +40,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -703,5 +704,110 @@ class ItachiSecurityAndCoreTest {
             db.close()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun naturalFastLaneIntentsAndMultiStepPassThrough() {
+        // Polite Chinese single-step commands hit <1ms local fast lane
+        val openWeChat = IntentRouter.route("帮我打开微信")
+        assertNotNull(openWeChat)
+        assertEquals("app.open", openWeChat!!.name)
+        assertEquals("微信", openWeChat["app"])
+
+        val volDown = IntentRouter.route("请把音量调小一点")
+        assertNotNull(volDown)
+        assertEquals("volume", volDown!!.name)
+
+        val goHome = IntentRouter.route("帮我返回桌面")
+        assertNotNull(goHome)
+        assertEquals("device.nav", goHome!!.name)
+        assertEquals("home", goHome["action"])
+
+        val lookScreen = IntentRouter.route("给我看一下屏幕")
+        assertNotNull(lookScreen)
+        assertEquals("screen.look", lookScreen!!.name)
+
+        val selfCheck = IntentRouter.route("系统自检")
+        assertNotNull(selfCheck)
+        assertEquals("status", selfCheck!!.name)
+
+        // Multi-step compound commands pass through to Cortex + Tool Calling instead of truncating
+        assertNull(IntentRouter.route("帮我打开微信然后看一下屏幕"))
+    }
+
+    @Test
+    fun unifiedInlineToolCallBridgeExecutesToolsSafely() = runTest {
+        val executed = mutableListOf<String>()
+        var turn = 0
+        val capturedToolResults = mutableListOf<String>()
+
+        // Simulates a local GGUF (Qwen2.5 3B) or open-weights cloud model emitting <tool_call> text
+        val inlineToolMind = object : IMind {
+            override val id = "local-gguf"
+            override val isPrivate = true
+            override val isAvailable = true
+            override suspend fun chat(messages: JsonArray, tools: JsonArray?, deep: Boolean, maxTokens: Int): JsonObject {
+                // Verify compact prompt generator works cleanly on the live Cortex tool specs
+                if (turn == 0 && tools != null) {
+                    val guide = com.itachi.android.service.LocalLlamaMind.buildCompactToolPrompt(tools)
+                    assertTrue(guide.contains("app_open(app)"))
+                    assertTrue(guide.contains("<tool_call>"))
+                }
+                for (el in messages) {
+                    val obj = el.jsonObject
+                    if (obj["role"]?.toString()?.contains("tool") == true) {
+                        capturedToolResults.add(obj["content"]?.toString().orEmpty())
+                    }
+                }
+                val content = if (turn++ == 0) {
+                    """<tool_call>{"name":"app_open","arguments":{"app":"微信"}}</tool_call>"""
+                } else {
+                    "已为您打开微信。"
+                }
+                return buildJsonObject {
+                    put("choices", buildJsonArray {
+                        add(buildJsonObject {
+                            put("message", buildJsonObject {
+                                put("role", "assistant")
+                                put("content", content)
+                            })
+                        })
+                    })
+                }
+            }
+        }
+
+        val appOpenTool = ToolSpec(
+            name = "app_open",
+            description = "在手机上启动指定应用。",
+            parametersSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("app", buildJsonObject { put("type", "string") })
+                })
+            }
+        ) { args ->
+            val app = args["app"]?.toString()?.trim('"').orEmpty()
+            executed.add(app)
+            "已打开应用：$app"
+        }
+
+        val cortex = Cortex { listOf(inlineToolMind) }
+        val result = cortex.think(
+            systemPrompt = "你是 ITACHI",
+            history = listOf("user" to "帮我打开微信然后确认一下"),
+            tools = listOf(appOpenTool),
+            deep = false,
+            privateOnly = false,
+            isPrivateTouched = { false }
+        )
+
+        assertEquals(listOf("微信"), executed)
+        assertEquals(1, result.steps)
+        assertEquals("已为您打开微信。", result.text)
+        assertTrue(capturedToolResults.any { it.contains("已打开应用：微信") })
+
+        // Security check: disallowed/unknown inline tool calls are NEVER extracted
+        assertNull(cortex.extractInlineToolCalls("""<tool_call>{"name":"rm_rf","arguments":{}}</tool_call>""", setOf("app_open")))
     }
 }

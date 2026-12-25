@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
@@ -258,24 +259,39 @@ class LocalLlamaMind(
             val obj = el.jsonObject
             val role = obj.str("role").orEmpty()
             val content = obj.str("content").orEmpty().trim()
-            if (content.isBlank()) continue
+            val toolCalls = obj["tool_calls"]?.jsonArray
             when (role) {
-                "system" -> systemParts.add(content)
-                "user" -> convoParts.add("用户：$content")
-                "assistant" -> convoParts.add("助手：$content")
-                else -> convoParts.add("$role：$content")
+                "system" -> if (content.isNotBlank()) systemParts.add(content)
+                "user" -> if (content.isNotBlank()) convoParts.add("用户：$content")
+                "assistant" -> {
+                    if (!toolCalls.isNullOrEmpty()) {
+                        val summary = toolCalls.mapNotNull { callEl ->
+                            val fn = callEl.jsonObject["function"]?.jsonObject
+                            val n = fn?.str("name").orEmpty()
+                            val a = fn?.str("arguments").orEmpty()
+                            if (n.isNotBlank()) "$n($a)" else null
+                        }.joinToString(", ")
+                        if (summary.isNotBlank()) convoParts.add("助手调用工具：$summary")
+                    }
+                    if (content.isNotBlank()) convoParts.add("助手：$content")
+                }
+                "tool" -> if (content.isNotBlank()) convoParts.add("工具执行结果：${content.take(900)}")
+                else -> if (content.isNotBlank()) convoParts.add("$role：$content")
             }
         }
-        val sysPrompt = systemParts.joinToString("\n").ifBlank {
+        val baseSys = systemParts.joinToString("\n").ifBlank {
             "你是运行在用户安卓手机本地的私人 AI 助手 ITACHI，请使用简洁准确的中文回复。"
         }
+        val toolGuide = if (!tools.isNullOrEmpty()) buildCompactToolPrompt(tools) else ""
+        val sysPrompt = if (toolGuide.isNotBlank()) "$baseSys\n$toolGuide" else baseSys
+
         val prompt = if (convoParts.size <= 1) {
             convoParts.firstOrNull()?.removePrefix("用户：").orEmpty()
         } else {
             convoParts.takeLast(6).joinToString("\n")
         }
 
-        val cappedTokens = (if (deep) 768 else 384).coerceAtMost(maxTokens.coerceAtLeast(128))
+        val cappedTokens = (if (deep) 512 else 256).coerceAtMost(maxTokens.coerceAtLeast(128))
         val (replyText, tps) = backend.complete(handle, prompt, sysPrompt, cappedTokens)
         _state.value = _state.value.copy(
             lastTokPerSec = tps,
@@ -291,6 +307,49 @@ class LocalLlamaMind(
                     })
                 })
             })
+        }
+    }
+
+    companion object {
+        private val PRIORITY_LOCAL_TOOLS = listOf(
+            "app_open", "volume", "media", "device_nav",
+            "screen_look", "press", "scroll", "type_text",
+            "remind", "task_add", "memory_save", "memory_search",
+            "page_open", "weather"
+        )
+
+        /**
+         * Renders an ultra-compact (~180 token) Qwen2.5-native `<tool_call>` guide from the live
+         * Cortex tool specs so 3B on-device models can invoke real Android tools without slowing down.
+         */
+        internal fun buildCompactToolPrompt(tools: JsonArray): String {
+            val byName = LinkedHashMap<String, JsonObject>()
+            for (el in tools) {
+                val fn = el.jsonObject["function"]?.jsonObject ?: continue
+                val name = fn.str("name").orEmpty()
+                if (name.isNotBlank()) byName[name] = fn
+            }
+            if (byName.isEmpty()) return ""
+
+            val ordered = PRIORITY_LOCAL_TOOLS.mapNotNull { byName[it] } +
+                byName.entries.filter { it.key !in PRIORITY_LOCAL_TOOLS }.take(4).map { it.value }
+
+            val lines = ordered.map { fn ->
+                val name = fn.str("name").orEmpty()
+                val props = fn["parameters"]?.jsonObject?.get("properties")?.jsonObject?.keys.orEmpty()
+                val sig = if (props.isEmpty()) "$name()" else "$name(${props.joinToString(",")})"
+                val desc = fn.str("description").orEmpty().take(28)
+                "- $sig: $desc"
+            }
+
+            return buildString {
+                appendLine("【工具调用协议】需要操控手机、查日程/记忆/天气或执行动作时，请直接且仅输出标准标签（不要解释）：")
+                appendLine("<tool_call>{\"name\":\"工具名\",\"arguments\":{...}}</tool_call>")
+                appendLine("示例：<tool_call>{\"name\":\"app_open\",\"arguments\":{\"app\":\"微信\"}}</tool_call>")
+                appendLine("可用工具：")
+                lines.forEach { appendLine(it) }
+                append("收到「工具执行结果」后，用一句简洁中文向用户汇报结果。")
+            }
         }
     }
 }

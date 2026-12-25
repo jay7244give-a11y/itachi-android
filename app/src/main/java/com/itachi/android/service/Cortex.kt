@@ -43,6 +43,58 @@ class Cortex(private val minds: () -> List<IMind>) {
         "<\\|?/?tool_(?:call|response)\\|?>[\\s\\S]*?(<\\|?/?tool_(?:call|response)\\|?>|$)|\\bcall:\\w+\\{[^}]*\\}",
         RegexOption.IGNORE_CASE
     )
+    private val taggedToolCallRegex = Regex(
+        "<\\|?tool_call\\|?>\\s*(\\{[\\s\\S]*?\\})\\s*</\\|?tool_call\\|?>",
+        RegexOption.IGNORE_CASE
+    )
+    private val fencedJsonCallRegex = Regex(
+        "```(?:json)?\\s*(\\{[\\s\\S]*?\"name\"[\\s\\S]*?\\})\\s*```",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal fun extractInlineToolCalls(content: String, allowedNames: Set<String>): JsonArray? {
+        if (content.isBlank() || allowedNames.isEmpty()) return null
+        val candidates = buildList {
+            taggedToolCallRegex.findAll(content).forEach { add(it.groupValues[1]) }
+            if (isEmpty()) {
+                fencedJsonCallRegex.findAll(content).forEach { add(it.groupValues[1]) }
+            }
+            if (isEmpty()) {
+                val trimmed = content.trim()
+                if (trimmed.startsWith("{") && trimmed.endsWith("}") && trimmed.contains("\"name\"")) {
+                    add(trimmed)
+                }
+            }
+        }
+        if (candidates.isEmpty()) return null
+
+        val parsedCalls = buildJsonArray {
+            var idx = 1
+            for (raw in candidates) {
+                val obj = ItachiJson.parseObject(raw) ?: continue
+                val name = obj.str("name")?.trim().orEmpty()
+                if (name !in allowedNames) continue
+                val argsEl = obj["arguments"] ?: obj["parameters"]
+                val argsJson = when (argsEl) {
+                    is JsonObject -> argsEl.toString()
+                    null -> "{}"
+                    else -> {
+                        val s = obj.str("arguments") ?: obj.str("parameters") ?: "{}"
+                        if (ItachiJson.parseObject(s) != null) s else "{}"
+                    }
+                }
+                add(buildJsonObject {
+                    put("id", "inline_call_${idx++}")
+                    put("type", "function")
+                    put("function", buildJsonObject {
+                        put("name", name)
+                        put("arguments", argsJson)
+                    })
+                })
+            }
+        }
+        return parsedCalls.takeIf { it.isNotEmpty() }
+    }
 
     fun available(privateOnly: Boolean = false): Boolean =
         minds().any { it.isAvailable && (it.isPrivate || !privateOnly) }
@@ -65,6 +117,7 @@ class Cortex(private val minds: () -> List<IMind>) {
         for (mind in candidates) {
             // Security fix: never expose private-data tools to a cloud provider unless mind.isPrivate == true.
             val allowedTools = if (mind.isPrivate) tools else tools.filterNot { it.isPrivateData }
+            val allowedNames = allowedTools.map { it.name }.toSet()
             val specs = buildJsonArray {
                 for (t in allowedTools) {
                     add(buildJsonObject {
@@ -96,14 +149,21 @@ class Cortex(private val minds: () -> List<IMind>) {
                     val doc = mind.chat(JsonArray(msgs), toolArg, deep, if (deep) 2400 else 900)
                     val msg = doc["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("message")?.jsonObject
                         ?: throw IllegalStateException("模型未返回有效消息。")
-                    val calls = msg["tool_calls"]?.jsonArray
+                    val nativeCalls = msg["tool_calls"]?.jsonArray
+                    val content = msg.str("content").orEmpty()
+                    val calls = if (!nativeCalls.isNullOrEmpty()) {
+                        nativeCalls
+                    } else if (steps < maxSteps) {
+                        extractInlineToolCalls(content, allowedNames)
+                    } else {
+                        null
+                    }
 
                     if (calls.isNullOrEmpty()) {
-                        val content = msg.str("content").orEmpty()
                         if (leakRegex.containsMatchIn(content) && leaks++ < 2) {
                             msgs.add(buildJsonObject {
                                 put("role", "user")
-                                put("content", "[System check] Tool call syntax appeared as plain text. Either invoke a real function call or answer concisely in plain language.")
+                                put("content", "[System check] Tool call syntax appeared as plain text. Either invoke a valid tool call or answer concisely in plain language.")
                             })
                             continue
                         }
@@ -119,9 +179,10 @@ class Cortex(private val minds: () -> List<IMind>) {
                         )
                     }
 
+                    val assistantContent = if (!nativeCalls.isNullOrEmpty()) content else leakRegex.replace(content, "").trim()
                     msgs.add(buildJsonObject {
                         put("role", "assistant")
-                        put("content", msg.str("content").orEmpty())
+                        put("content", assistantContent)
                         put("tool_calls", calls)
                     })
 
