@@ -1,1 +1,1 @@
-9e750c3e32c952c08a6856a99ccb337de5a46df0b0f18664dafe732b3355352b  ITACHI-0.9.5-android-debug.apk
+20225f26d27e8fff0579ba466a7e7c4af06c4014aadbff1e505e5fd16e7f521a  ITACHI-0.9.5-android-debug.apk
