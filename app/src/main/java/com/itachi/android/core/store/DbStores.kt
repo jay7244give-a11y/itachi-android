@@ -77,8 +77,7 @@ class SettingsStore(
         }
         val now = clock.nowMs()
         db.exec(
-            """INSERT INTO settings(key,value,updated) VALUES(?,?,?)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated""",
+            "INSERT OR REPLACE INTO settings(key,value,updated) VALUES(?,?,?)",
             listOf(key, value, now)
         )
         events.publish("settings.changed", ItachiJson.obj { put("key", key) }, by, "settings")

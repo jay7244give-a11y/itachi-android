@@ -183,20 +183,24 @@ fun OculusIris(
                 )
             }
 
-            // Iris dome (AGSL RuntimeShader on Android 13+, radial Canvas fallback on Android 8-12)
+            // Iris dome (AGSL RuntimeShader on Android 13+, radial Canvas fallback on Android 8-12 or incompatible GPU)
             drawCircle(color = Color(0xFF030B18), radius = irisR, center = center)
-            if (shader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                shader.setFloatUniform("uRes", this.size.width, this.size.height)
-                shader.setFloatUniform("uIrisR", irisR)
-                shader.setFloatUniform("uTime", Math.toRadians(spin.toDouble()).toFloat())
-                shader.setFloatUniform("uDeep", deepAnim)
-                shader.setFloatUniform("uVoice", levelAnim)
-                drawCircle(
-                    brush = ShaderBrush(shader),
-                    radius = irisR,
-                    center = center
-                )
-            } else {
+            val drawnWithShader = if (shader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                runCatching {
+                    shader.setFloatUniform("uRes", this.size.width, this.size.height)
+                    shader.setFloatUniform("uIrisR", irisR)
+                    shader.setFloatUniform("uTime", Math.toRadians(spin.toDouble()).toFloat())
+                    shader.setFloatUniform("uDeep", deepAnim)
+                    shader.setFloatUniform("uVoice", levelAnim)
+                    drawCircle(
+                        brush = ShaderBrush(shader),
+                        radius = irisR,
+                        center = center
+                    )
+                    true
+                }.getOrDefault(false)
+            } else false
+            if (!drawnWithShader) {
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(

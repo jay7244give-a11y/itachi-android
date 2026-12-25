@@ -13,8 +13,8 @@ android {
         applicationId = "com.itachi.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 900
-        versionName = "0.9.0-android"
+        versionCode = 901
+        versionName = "0.9.1-android"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

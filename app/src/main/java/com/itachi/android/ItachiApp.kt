@@ -158,7 +158,7 @@ class ItachiContainer(app: Application) {
         }.getOrDefault(emptyList())
         _turns.value = hydrated
         refreshReactiveState()
-        DailyBackupWorker.schedule(app)
+        runCatching { DailyBackupWorker.schedule(app) }
     }
 
     fun appendTurn(fromOwner: Boolean, text: String, scene: Scene? = null, deep: Boolean = false) {

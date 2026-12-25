@@ -108,23 +108,27 @@ class AndroidVoiceEngine(
     @Volatile private var sessionTools: List<ToolSpec> = emptyList()
 
     init {
-        tts = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.SIMPLIFIED_CHINESE
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        _state.value = _state.value.copy(mode = VoiceMode.SPEAKING)
+        tts = runCatching {
+            TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    runCatching {
+                        tts?.language = Locale.SIMPLIFIED_CHINESE
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                _state.value = _state.value.copy(mode = VoiceMode.SPEAKING)
+                            }
+                            override fun onDone(utteranceId: String?) {
+                                _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
+                            }
+                        })
                     }
-                    override fun onDone(utteranceId: String?) {
-                        _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
-                    }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
-                    }
-                })
+                }
             }
-        }
+        }.getOrNull()
     }
 
     fun hasMicPermission(): Boolean =

@@ -136,15 +136,20 @@ class UsageTracker(
         Instant.ofEpochMilli(clock.nowMs()).atZone(ZoneId.systemDefault()).format(dayFmt)
 
     fun add(provider: String, unitsIn: Long = 0, unitsOut: Long = 0, cost: Double = 0.0) {
-        db.exec(
-            """INSERT INTO usage(day,provider,requests,units_in,units_out,cost) VALUES(?,?,1,?,?,?)
-               ON CONFLICT(day,provider) DO UPDATE SET
-                 requests = requests + 1,
-                 units_in = units_in + excluded.units_in,
-                 units_out = units_out + excluded.units_out,
-                 cost = cost + excluded.cost""",
-            listOf(today(), provider, unitsIn, unitsOut, cost)
-        )
+        val d = today()
+        db.tx {
+            val updated = db.exec(
+                """UPDATE usage SET requests = requests + 1, units_in = units_in + ?, units_out = units_out + ?, cost = cost + ?
+                   WHERE day = ? AND provider = ?""",
+                listOf(unitsIn, unitsOut, cost, d, provider)
+            )
+            if (updated == 0) {
+                db.exec(
+                    "INSERT OR REPLACE INTO usage(day,provider,requests,units_in,units_out,cost) VALUES(?,?,1,?,?,?)",
+                    listOf(d, provider, unitsIn, unitsOut, cost)
+                )
+            }
+        }
     }
 
     fun requestsToday(provider: String): Long =

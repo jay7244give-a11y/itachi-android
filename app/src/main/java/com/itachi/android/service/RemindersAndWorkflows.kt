@@ -113,11 +113,18 @@ class WorkflowStore(private val db: SqlDriver, private val clock: ItachiClock) {
         require(cleanName.isNotBlank() && cleanCmd.isNotBlank()) { "名称和指令不能为空。" }
         val id = Ids.newId("wf")
         val now = clock.nowMs()
-        db.exec(
-            """INSERT INTO workflows(id,name,body,trusted,runs,failures,updated) VALUES(?,?,?,1,0,0,?)
-               ON CONFLICT(name) DO UPDATE SET body=excluded.body, updated=excluded.updated""",
-            listOf(id, cleanName, cleanCmd, now)
-        )
+        db.tx {
+            val updated = db.exec(
+                "UPDATE workflows SET body = ?, updated = ? WHERE name = ?",
+                listOf(cleanCmd, now, cleanName)
+            )
+            if (updated == 0) {
+                db.exec(
+                    "INSERT INTO workflows(id,name,body,trusted,runs,failures,updated) VALUES(?,?,?,1,0,0,?)",
+                    listOf(id, cleanName, cleanCmd, now)
+                )
+            }
+        }
         return all().first { it.name == cleanName }
     }
 

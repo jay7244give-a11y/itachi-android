@@ -306,8 +306,7 @@ class GuardianService(
         } else {
             val exp = lifeMs?.let { now + it }
             db.exec(
-                """INSERT INTO grants(capability,scope,mode,created,expires) VALUES(?,?,?,?,?)
-                   ON CONFLICT(capability,scope) DO UPDATE SET mode=excluded.mode, expires=excluded.expires""",
+                "INSERT OR REPLACE INTO grants(capability,scope,mode,created,expires) VALUES(?,?,?,?,?)",
                 listOf(capability, normScope, mode, now, exp)
             )
         }

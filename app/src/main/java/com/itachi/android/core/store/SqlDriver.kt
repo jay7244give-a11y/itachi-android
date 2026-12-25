@@ -284,7 +284,9 @@ class AndroidSqlDriver(context: Context, dbName: String = "itachi.db") : SqlDriv
         }
     }
 
-    private val db: SQLiteDatabase = helper.writableDatabase.also {
+    private val db: SQLiteDatabase = helper.writableDatabase
+
+    init {
         ItachiSchema.migrate(this)
     }
 
@@ -307,6 +309,11 @@ class AndroidSqlDriver(context: Context, dbName: String = "itachi.db") : SqlDriv
     }.toTypedArray()
 
     override fun exec(sql: String, args: List<Any?>): Int = synchronized(gate) {
+        val upper = sql.trimStart().uppercase()
+        if (args.isEmpty() && (upper.startsWith("CREATE") || upper.startsWith("DROP") || upper.startsWith("ALTER") || upper.startsWith("PRAGMA"))) {
+            db.execSQL(sql)
+            return@synchronized 1
+        }
         val stmt = db.compileStatement(sql)
         try {
             args.forEachIndexed { idx, raw ->
@@ -323,7 +330,6 @@ class AndroidSqlDriver(context: Context, dbName: String = "itachi.db") : SqlDriv
                     else -> stmt.bindString(p, raw.toString())
                 }
             }
-            val upper = sql.trimStart().uppercase()
             when {
                 upper.startsWith("UPDATE") || upper.startsWith("DELETE") -> stmt.executeUpdateDelete()
                 upper.startsWith("INSERT") -> if (stmt.executeInsert() == -1L) 0 else 1
