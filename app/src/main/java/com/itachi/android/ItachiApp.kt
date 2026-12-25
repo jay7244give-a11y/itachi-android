@@ -64,7 +64,7 @@ class ItachiContainer(app: Application) {
         onCancelled = { ReminderReceiver.cancel(app, it) }
     )
     val chats = ChatImportStore(db, clock)
-    val offlineModels = OfflineModelManager(app)
+    val offlineModels = OfflineModelManager(app, secrets)
     val localLlama = LocalLlamaMind(settings, offlineModels)
     val cloudMind = CloudMind(settings, secrets, usage)
     val cortex = Cortex { listOf(localLlama, cloudMind) }

@@ -62,10 +62,16 @@ data class AiProvider(
                 "推理极快，提供免费额度。"
             ),
             AiProvider(
+                "huggingface", "Hugging Face",
+                "https://router.huggingface.co/v1",
+                "https://huggingface.co/settings/tokens",
+                "支持 HF Inference Providers 路由（可加 :fastest / :cheapest 后缀），同时复用此 Token 在端侧 GGUF 页下载受限模型。"
+            ),
+            AiProvider(
                 "custom", "自定义 OpenAI 接口 / 本地服务",
                 "",
                 "",
-                "兼容 Ollama、LM Studio、Termux llama-server 或任意 OpenAI 格式接口。"
+                "兼容 Ollama、LM Studio、Termux llama-server / AetherOS 或任意 OpenAI 格式接口。"
             )
         )
 
@@ -134,6 +140,7 @@ class CloudMind(
             "openai" -> "gpt-4o-mini"
             "anthropic" -> "claude-sonnet-4-20250514"
             "groq" -> "llama-3.3-70b-versatile"
+            "huggingface" -> "Qwen/Qwen2.5-7B-Instruct:fastest"
             else -> ""
         }
     }
@@ -271,6 +278,9 @@ class CloudMind(
             "anthropic" -> ids.firstOrNull { it.contains("sonnet", true) }
             "openrouter" -> ids.firstOrNull { it.endsWith(":free") }
             "groq" -> ids.firstOrNull { it.contains("70b", true) }
+            "huggingface" -> ids.firstOrNull { it.contains("Qwen", true) && it.contains("Instruct", true) }
+                ?: ids.firstOrNull { it.contains("DeepSeek", true) }
+                ?: ids.firstOrNull { it.contains("Llama", true) }
             else -> null
         } ?: ids.firstOrNull()
         ModelListResult(ids, suggested)
@@ -318,12 +328,12 @@ class CloudMind(
         }.getOrDefault("")
         val clean = rawMsg
             .replace(Regex("\\s+"), " ")
-            .replace(Regex("\\b(sk|gsk|AIza)[\\w\\-*.]{4,}"), "…")
+            .replace(Regex("\\b(sk|gsk|AIza|hf_)[\\w\\-*.]{4,}"), "…")
             .trim()
             .take(160)
         return when {
-            code == 401 || code == 403 -> "${p.name} 拒绝了 API Key，请检查是否复制完整。"
-            code == 402 -> "${p.name} 提示账户余额不足。"
+            code == 401 || code == 403 -> "${p.name} 拒绝了 API Key / Token，请检查权限或是否复制完整。"
+            code == 402 -> "${p.name} 提示账户余额或额度不足。"
             code == 404 -> "${p.name} 找不到所选模型，请重新选择。"
             code == 429 -> "${p.name} 达到频率或额度限制。$clean".trim()
             code >= 500 -> "${p.name} 服务端暂时故障（HTTP $code）。"

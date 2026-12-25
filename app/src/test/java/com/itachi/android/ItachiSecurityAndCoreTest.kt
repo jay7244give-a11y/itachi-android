@@ -559,6 +559,15 @@ class ItachiSecurityAndCoreTest {
         assertTrue(r2.deep)
         assertTrue(autoDeepEvents.contains(true))
         assertEquals(listOf(false, true), observedDeepFlags)
+
+        // 8. Hugging Face provider & encrypted secret allowlist verification
+        val hf = com.itachi.android.service.AiProvider.of("huggingface")
+        assertNotNull(hf)
+        assertEquals("https://router.huggingface.co/v1", hf!!.baseUrl)
+        assertEquals("ai.huggingface", hf.secretName)
+        secrets.set("ai.huggingface", "hf_test_token_12345")
+        assertTrue(secrets.has("ai.huggingface"))
+        assertEquals("Qwen/Qwen2.5-7B-Instruct:fastest", cloud.modelFor(hf, deep = false))
         db.close()
     }
 }

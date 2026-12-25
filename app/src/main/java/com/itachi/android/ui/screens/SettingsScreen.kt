@@ -312,9 +312,14 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
 private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.coroutines.CoroutineScope) {
     val hw = remember { container.offlineModels.hardwareInfo() }
     val progressMap by container.offlineModels.progress.collectAsState()
+    val catalog by container.offlineModels.catalogState.collectAsState()
     val llamaState by container.localLlama.state.collectAsState()
     var verifyMsg by remember { mutableStateOf("") }
     var expectedSha by remember { mutableStateOf("") }
+    var hfQuery by remember { mutableStateOf("") }
+    var hfStatus by remember { mutableStateOf("") }
+    var hfRepos by remember { mutableStateOf<List<com.itachi.android.service.HfRepoSummary>>(emptyList()) }
+    var hfFiles by remember { mutableStateOf<List<com.itachi.android.service.HfGgufFile>>(emptyList()) }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
@@ -347,6 +352,111 @@ private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.co
         }
 
         item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = ItachiColors.GlassCard,
+                border = BorderStroke(1.dp, ItachiColors.DeepGold.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("🤗 Hugging Face 模型库直搜 (GGUF)", color = ItachiColors.DeepGold, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "搜索任意开源 GGUF 仓库或直接粘贴 owner/repo；受限模型会自动复用「AI 模型 → Hugging Face」中加密保存的 HF Token，并自动附带官方 LFS SHA-256 严格校验。",
+                        color = ItachiColors.MutedText,
+                        fontSize = 11.sp
+                    )
+                    OutlinedTextField(
+                        value = hfQuery,
+                        onValueChange = { hfQuery = it },
+                        label = { Text("关键词或仓库名（如 Qwen2.5、Llama-3.2、DeepSeek）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    hfStatus = "正在搜索 Hugging Face Hub…"
+                                    hfFiles = emptyList()
+                                    runCatching { container.offlineModels.searchHuggingFaceGguf(hfQuery) }
+                                        .onSuccess { list ->
+                                            hfRepos = list
+                                            hfStatus = if (list.isEmpty()) "未找到包含 GGUF 的仓库，换个关键词试试。" else "找到 ${list.size} 个热门 GGUF 仓库，点击下方任意仓库查看量化文件："
+                                        }
+                                        .onFailure { hfStatus = "搜索失败：${it.message}" }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ItachiColors.DeepGold, contentColor = ItachiColors.Obsidian)
+                        ) { Text("搜寻 HF") }
+                        OutlinedButton(onClick = {
+                            scope.launch {
+                                hfStatus = "正在读取仓库 .gguf 文件列表…"
+                                runCatching { container.offlineModels.listHuggingFaceGgufFiles(hfQuery) }
+                                    .onSuccess { files ->
+                                        hfFiles = files
+                                        hfStatus = if (files.isEmpty()) "该仓库 main 分支下未找到 .gguf 文件。" else "共发现 ${files.size} 个 .gguf 文件，点击即可断点下载："
+                                    }
+                                    .onFailure { hfStatus = "读取失败：${it.message}" }
+                            }
+                        }) { Text("查仓库文件") }
+                    }
+                    if (hfStatus.isNotBlank()) {
+                        Text(hfStatus, color = ItachiColors.CyanBright, fontSize = 11.sp)
+                    }
+                    if (hfRepos.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            hfRepos.forEach { repo ->
+                                FilterChip(
+                                    selected = hfQuery.trim().equals(repo.repoId, ignoreCase = true),
+                                    onClick = {
+                                        hfQuery = repo.repoId
+                                        scope.launch {
+                                            hfStatus = "正在读取 ${repo.repoId} 的 .gguf 文件…"
+                                            runCatching { container.offlineModels.listHuggingFaceGgufFiles(repo.repoId) }
+                                                .onSuccess { files ->
+                                                    hfFiles = files
+                                                    hfStatus = if (files.isEmpty()) "该仓库未找到 .gguf 文件。" else "${repo.repoId} 共 ${files.size} 个 .gguf 量化文件："
+                                                }
+                                                .onFailure { hfStatus = "读取失败：${it.message}" }
+                                        }
+                                    },
+                                    label = { Text("${repo.repoId} (${repo.likes}★)", fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+                    if (hfFiles.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            hfFiles.take(8).forEach { f ->
+                                val mb = (f.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(f.path.substringAfterLast('/'), color = ItachiColors.IceText, fontSize = 12.sp)
+                                        Text("${mb} MB${if (f.sha256 != null) " · 含官方 SHA-256" else ""}", color = ItachiColors.MutedText, fontSize = 10.sp)
+                                    }
+                                    OutlinedButton(onClick = {
+                                        runCatching {
+                                            val spec = container.offlineModels.registerHuggingFaceGguf(f)
+                                            container.offlineModels.startDownload(spec) { msg -> verifyMsg = msg }
+                                            hfStatus = "已加入端侧列表并开始下载：${spec.fileName}"
+                                        }.onFailure { hfStatus = "导入失败：${it.message}" }
+                                    }) { Text("下载", fontSize = 11.sp) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
             OutlinedTextField(
                 value = expectedSha,
                 onValueChange = { expectedSha = it },
@@ -360,7 +470,7 @@ private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.co
             }
         }
 
-        items(container.offlineModels.catalog, key = { it.id }) { spec ->
+        items(catalog, key = { it.id }) { spec ->
             val prog = progressMap[spec.id]
             val installed = container.offlineModels.isInstalled(spec)
             val isActive = llamaState.selectedModelId == spec.id

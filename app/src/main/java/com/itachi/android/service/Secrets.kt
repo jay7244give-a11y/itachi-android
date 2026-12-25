@@ -33,7 +33,7 @@ class InMemorySecretsStore : SecretsStore {
 
 object SecretsAllowlist {
     val allowed: Set<String> = setOf(
-        "gemini", "ai.openai", "ai.anthropic", "ai.openrouter", "ai.groq", "ai.custom",
+        "gemini", "ai.openai", "ai.anthropic", "ai.openrouter", "ai.groq", "ai.huggingface", "ai.custom",
         "github.pat", "phone.box", "phone.token"
     )
     fun requireAllowed(name: String) {

@@ -32,18 +32,24 @@ jobs:
       - name: Compute APK metadata
         id: meta
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk ITACHI-0.9.2-android-debug.apk
-          SHA=$(sha256sum ITACHI-0.9.2-android-debug.apk | awk '{print $1}')
-          SIZE_MB=$(du -m ITACHI-0.9.2-android-debug.apk | awk '{print $1}')
+          VER=$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | cut -d'"' -f2)
+          SHORT_VER="${VER%-android}"
+          APK_NAME="ITACHI-${VER}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          SHA=$(sha256sum "$APK_NAME" | awk '{print $1}')
+          SIZE_MB=$(du -m "$APK_NAME" | awk '{print $1}')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "short_ver=$SHORT_VER" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "size_mb=$SIZE_MB" >> "$GITHUB_OUTPUT"
-          echo "Built ITACHI-0.9.2-android-debug.apk (${SIZE_MB} MB), SHA-256: $SHA"
+          echo "Built $APK_NAME (${SIZE_MB} MB), SHA-256: $SHA"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ITACHI-0.9.2-android-debug-apk
-          path: ITACHI-0.9.2-android-debug.apk
+          name: ${{ steps.meta.outputs.apk_name }}
+          path: ${{ steps.meta.outputs.apk_name }}
 
       - name: Publish APK to GitHub Pages branch (apk-v0.9.0)
         run: |
@@ -52,15 +58,15 @@ jobs:
           rm -rf /tmp/apk-pub
           git clone --branch apk-v0.9.0 "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/apk-pub
           rm -f /tmp/apk-pub/ITACHI-*.apk
-          cp ITACHI-0.9.2-android-debug.apk /tmp/apk-pub/
-          sha256sum ITACHI-0.9.2-android-debug.apk > /tmp/apk-pub/SHA256SUMS.txt
+          cp "${{ steps.meta.outputs.apk_name }}" /tmp/apk-pub/
+          sha256sum "${{ steps.meta.outputs.apk_name }}" > /tmp/apk-pub/SHA256SUMS.txt
           cat > /tmp/apk-pub/index.html <<EOF
           <!doctype html>
           <html lang="zh-Hant">
           <head>
             <meta charset="utf-8" />
             <meta name="viewport" content="width=device-width,initial-scale=1" />
-            <title>ITACHI 0.9.2 Android APK（内置 llama.cpp 端侧引擎）</title>
+            <title>ITACHI ${{ steps.meta.outputs.short_ver }} Android APK（内置 llama.cpp + Hugging Face）</title>
             <style>
               body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#070d18;color:#e6f4ff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px}
               .card{max-width:440px;width:100%;background:rgba(16,27,48,.88);border:1px solid rgba(56,189,248,.35);border-radius:18px;padding:26px;box-shadow:0 18px 48px rgba(0,0,0,.45)}
@@ -73,48 +79,46 @@ jobs:
           </head>
           <body>
             <div class="card">
-              <span class="tag">v0.9.2 · 内置 llama.cpp 端侧离线推理引擎</span>
-              <h1>ITACHI 0.9.2 Android</h1>
-              <p>已内置 ARM64 NEON llama.cpp 离线推理内核。覆盖安装后保留已下载的 2 GB Qwen2.5 3B 模型，直接点「启用离线引擎」即可断网对话！</p>
-              <a class="btn" href="./ITACHI-0.9.2-android-debug.apk" download="ITACHI-0.9.2-android-debug.apk">立即下载 v0.9.2 APK（${{ steps.meta.outputs.size_mb }} MB）</a>
+              <span class="tag">v${{ steps.meta.outputs.short_ver }} · 内置 llama.cpp + Hugging Face</span>
+              <h1>ITACHI ${{ steps.meta.outputs.short_ver }} Android</h1>
+              <p>已内置 ARM64 NEON llama.cpp 离线推理内核 + Hugging Face Inference Router 云端服务 + Hugging Face Hub 端侧 GGUF 直搜下载！</p>
+              <a class="btn" href="./${{ steps.meta.outputs.apk_name }}" download="${{ steps.meta.outputs.apk_name }}">立即下载 v${{ steps.meta.outputs.short_ver }} APK（${{ steps.meta.outputs.size_mb }} MB）</a>
               <div class="meta">
-                文件：ITACHI-0.9.2-android-debug.apk<br/>
+                文件：${{ steps.meta.outputs.apk_name }}<br/>
                 SHA-256：${{ steps.meta.outputs.sha256 }}
               </div>
-              <p style="font-size:12px;margin-top:14px">直接覆盖安装即可，不会清除手机里已下载的 GGUF 模型与本地记忆。</p>
+              <p style="font-size:12px;margin-top:14px">直接覆盖安装即可，完整保留手机里已下载的 2 GB Qwen2.5 3B GGUF 模型与本地记忆。</p>
             </div>
           </body>
           </html>
           EOF
           cd /tmp/apk-pub
           git add -A
-          git diff --cached --quiet || git commit -m "release: publish ITACHI 0.9.2 Android APK with built-in llama.cpp"
+          git diff --cached --quiet || git commit -m "release: publish ${{ steps.meta.outputs.apk_name }} with llama.cpp + Hugging Face"
           git push origin apk-v0.9.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create or update GitHub Release v0.9.2-android
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          TAG="v${{ steps.meta.outputs.version }}"
           NOTES=$(cat <<'NOTE_EOF'
-          ## ITACHI 0.9.2 Android Edition（内置 llama.cpp 端侧离线引擎）
+          ## ITACHI ${{ steps.meta.outputs.short_ver }} Android Edition（内置 llama.cpp + Hugging Face）
 
-          已内置 MIT 开源 `llama.cpp`（`arm64-v8a` NEON + Android 15 16KB 内存页就绪）端侧离线推理引擎。
-          直接覆盖安装后会完整保留你手机里已下载的 GGUF 模型（如 2 GB `Qwen2.5 3B`），无需重新下载！
-
-          ### 开启离线对话只需 2 步
-          1. 进入 **控制中心 → 端侧 GGUF**。
-          2. 在已安装的模型卡片上点击绿色 **「启用离线引擎」**，等待约 5–15 秒载入内存，回「驾驶舱」即可完全断网离线对话。
+          - **内置 ARM64 NEON `llama.cpp` 端侧离线引擎**：直接启用手机已下载的 `.gguf` 模型（覆盖安装完整保留已下好的 2 GB `Qwen2.5 3B`）。
+          - **新增 Hugging Face 云端推理服务商**：在「控制中心 → AI 模型」支持 `https://router.huggingface.co/v1`（支持 `:fastest` / `:cheapest` 路由与自动拉取模型）。
+          - **新增 Hugging Face Hub 端侧 GGUF 直搜导入**：在「控制中心 → 端侧 GGUF」可直接搜索全网 GGUF 仓库并断点下载（自动复用加密保存的 HF Token 与官方 LFS SHA-256 校验）。
 
           - **独立下载页**：https://jay7244give-a11y.github.io/itachi-android/
           - **SHA-256**：`${{ steps.meta.outputs.sha256 }}`
           NOTE_EOF
           )
-          if gh release view v0.9.2-android >/dev/null 2>&1; then
-            gh release upload v0.9.2-android ITACHI-0.9.2-android-debug.apk --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ steps.meta.outputs.apk_name }}" --clobber
           else
-            gh release create v0.9.2-android ITACHI-0.9.2-android-debug.apk \
-              --title "ITACHI 0.9.2 Android Edition（内置 llama.cpp 端侧离线引擎）" \
+            gh release create "$TAG" "${{ steps.meta.outputs.apk_name }}" \
+              --title "ITACHI ${{ steps.meta.outputs.short_ver }} Android Edition（内置 llama.cpp + Hugging Face）" \
               --notes "$NOTES"
           fi
