@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">ITACHI</string>
+    <string name="accessibility_service_label">ITACHI 屏幕感知与辅助操控</string>
+    <string name="accessibility_service_description">仅在你明确下达指令时，经 Guardian 安全权限网关审核后读取当前界面控件并执行点击、滚动或输入操作。严格屏蔽密码框、银行/密码管理器及 ITACHI 自身界面，绝不自动上传截图。</string>
+</resources>

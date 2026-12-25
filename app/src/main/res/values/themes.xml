@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.ItachiAndroid" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF040914</item>
+        <item name="android:statusBarColor">#FF040914</item>
+        <item name="android:navigationBarColor">#FF040914</item>
+    </style>
+</resources>
