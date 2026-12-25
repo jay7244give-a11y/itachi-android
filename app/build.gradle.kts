@@ -13,8 +13,8 @@ android {
         applicationId = "com.itachi.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 901
-        versionName = "0.9.1-android"
+        versionCode = 902
+        versionName = "0.9.2-android"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -79,6 +79,12 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // On-device llama.cpp GGUF inference runtime (MIT, arm64-v8a NEON, 16KB Android 15 ready).
+    // Enabled in CI / online builds via -PenableLocalLlama=true; offline sandbox tests stay green without it.
+    if (project.findProperty("enableLocalLlama")?.toString()?.toBoolean() == true) {
+        implementation("dev.ffmpegkit-maintained:llama-android:0.1.1")
+    }
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

@@ -312,6 +312,7 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
 private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.coroutines.CoroutineScope) {
     val hw = remember { container.offlineModels.hardwareInfo() }
     val progressMap by container.offlineModels.progress.collectAsState()
+    val llamaState by container.localLlama.state.collectAsState()
     var verifyMsg by remember { mutableStateOf("") }
     var expectedSha by remember { mutableStateOf("") }
 
@@ -320,18 +321,27 @@ private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.co
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = ItachiColors.GlassCard,
-                border = BorderStroke(1.dp, ItachiColors.GlassBorder),
+                border = BorderStroke(
+                    1.dp,
+                    if (llamaState.loadedModelId.isNotBlank()) ItachiColors.GoodGreen.copy(alpha = 0.7f) else ItachiColors.GlassBorder
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("设备端侧硬件检测", color = ItachiColors.CyanBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("设备端侧硬件与 llama.cpp 引擎", color = ItachiColors.CyanBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "引擎状态：${llamaState.status}",
+                        color = if (llamaState.loadedModelId.isNotBlank()) ItachiColors.GoodGreen else ItachiColors.DeepGold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
                     Text(
                         "总内存：${"%.1f".format(hw.totalRamGb)} GB · 可用内存：${"%.1f".format(hw.availableRamGb)} GB · 剩余存储：${"%.1f".format(hw.freeStorageGb)} GB",
                         color = ItachiColors.IceText,
                         fontSize = 12.sp
                     )
                     Text("Vulkan GPU：${if (hw.hasVulkan) "支持" else "未检测到"} · 建议档位：${hw.recommendedTier}", color = ItachiColors.MutedText, fontSize = 12.sp)
-                    Text("下载任务在应用后台持续运行（切标签页不中断），支持断点续传、HTTP 416 自动恢复与 SHA-256 校验。", color = ItachiColors.MutedText, fontSize = 11.sp)
+                    Text("启用本地 GGUF 后完全断网离线运行（100% 私密不离机），优先于云端 AI 执行。", color = ItachiColors.MutedText, fontSize = 11.sp)
                 }
             }
         }
@@ -353,16 +363,34 @@ private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.co
         items(container.offlineModels.catalog, key = { it.id }) { spec ->
             val prog = progressMap[spec.id]
             val installed = container.offlineModels.isInstalled(spec)
+            val isActive = llamaState.selectedModelId == spec.id
+            val isLoaded = llamaState.loadedModelId == spec.id
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = ItachiColors.GlassSurface,
-                border = BorderStroke(1.dp, if (installed) ItachiColors.GoodGreen.copy(alpha = 0.6f) else ItachiColors.GlassBorder),
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        isLoaded -> ItachiColors.GoodGreen
+                        installed -> ItachiColors.Cyan.copy(alpha = 0.6f)
+                        else -> ItachiColors.GlassBorder
+                    }
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(spec.name, color = ItachiColors.IceText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        Text(if (installed) "已安装" else "${spec.expectedBytes / (1024 * 1024)} MB", color = if (installed) ItachiColors.GoodGreen else ItachiColors.CyanBright, fontSize = 12.sp)
+                        Text(
+                            when {
+                                isLoaded -> "运行中"
+                                isActive -> "已设为默认"
+                                installed -> "已安装"
+                                else -> "${spec.expectedBytes / (1024 * 1024)} MB"
+                            },
+                            color = if (isLoaded || installed) ItachiColors.GoodGreen else ItachiColors.CyanBright,
+                            fontSize = 12.sp
+                        )
                     }
                     Text(spec.description, color = ItachiColors.MutedText, fontSize = 12.sp)
                     if (prog != null) {
@@ -374,7 +402,10 @@ private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.co
                             )
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         if (!installed) {
                             Button(
                                 enabled = prog?.active != true,
@@ -386,6 +417,32 @@ private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.co
                                 colors = ButtonDefaults.buttonColors(containerColor = ItachiColors.Cyan, contentColor = ItachiColors.Obsidian)
                             ) { Text(if (prog?.active == true) "后台下载中…" else "断点下载") }
                         } else {
+                            if (isLoaded) {
+                                OutlinedButton(
+                                    enabled = !llamaState.loading,
+                                    onClick = {
+                                        scope.launch {
+                                            container.localLlama.deactivateAndUnload()
+                                            verifyMsg = "已卸载 ${spec.name} 并释放手机内存。"
+                                        }
+                                    }
+                                ) { Text("卸载释放内存", color = ItachiColors.DeepGold) }
+                            } else {
+                                Button(
+                                    enabled = !llamaState.loading,
+                                    onClick = {
+                                        scope.launch {
+                                            verifyMsg = "正在加载 ${spec.name} 到本地推理引擎…"
+                                            val res = container.localLlama.activateModel(spec)
+                                            verifyMsg = res.fold(
+                                                onSuccess = { "✅ $it" },
+                                                onFailure = { "❌ ${it.message}" }
+                                            )
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ItachiColors.GoodGreen, contentColor = ItachiColors.Obsidian)
+                                ) { Text(if (llamaState.loading && isActive) "载入内存中…" else "启用离线引擎") }
+                            }
                             OutlinedButton(onClick = {
                                 scope.launch {
                                     val (ok, msg) = container.offlineModels.verifyModel(spec, expectedSha.ifBlank { null })
@@ -393,8 +450,11 @@ private fun OfflineGgufSettingsTab(container: ItachiContainer, scope: kotlinx.co
                                 }
                             }) { Text("校验 SHA-256") }
                             OutlinedButton(onClick = {
-                                container.offlineModels.delete(spec)
-                                verifyMsg = "已删除 ${spec.fileName}"
+                                scope.launch {
+                                    if (isActive || isLoaded) container.localLlama.deactivateAndUnload()
+                                    container.offlineModels.delete(spec)
+                                    verifyMsg = "已删除 ${spec.fileName}"
+                                }
                             }) { Text("删除", color = ItachiColors.AlertRed) }
                         }
                     }

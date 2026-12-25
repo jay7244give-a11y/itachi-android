@@ -20,6 +20,7 @@ import com.itachi.android.service.ChatImportStore
 import com.itachi.android.service.CloudMind
 import com.itachi.android.service.Cortex
 import com.itachi.android.service.DailyBackupWorker
+import com.itachi.android.service.LocalLlamaMind
 import com.itachi.android.service.OfflineModelManager
 import com.itachi.android.service.ReminderStore
 import com.itachi.android.service.ToolRegistry
@@ -64,8 +65,9 @@ class ItachiContainer(app: Application) {
     )
     val chats = ChatImportStore(db, clock)
     val offlineModels = OfflineModelManager(app)
+    val localLlama = LocalLlamaMind(settings, offlineModels)
     val cloudMind = CloudMind(settings, secrets, usage)
-    val cortex = Cortex { listOf(cloudMind) }
+    val cortex = Cortex { listOf(localLlama, cloudMind) }
 
     private val uiTurnSeq = AtomicLong(1L)
 
