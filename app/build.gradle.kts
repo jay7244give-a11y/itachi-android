@@ -13,8 +13,8 @@ android {
         applicationId = "com.itachi.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 904
-        versionName = "0.9.4-android"
+        versionCode = 905
+        versionName = "0.9.5-android"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -56,6 +56,14 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/DEPENDENCIES"
+        }
+        jniLibs {
+            pickFirsts += listOf(
+                "**/libc++_shared.so",
+                "**/libjnidispatch.so",
+                "**/libvosk.so"
+            )
         }
     }
 }
@@ -84,6 +92,15 @@ dependencies {
     // Enabled in CI / online builds via -PenableLocalLlama=true; offline sandbox tests stay green without it.
     if (project.findProperty("enableLocalLlama")?.toString()?.toBoolean() == true) {
         implementation("dev.ffmpegkit-maintained:llama-android:0.1.1")
+    }
+
+    // On-device Vosk offline STT runtime (Apache-2.0, 16kHz PCM streaming + JNA AAR).
+    // Enabled in CI / online builds via -PenableVosk=true; offline sandbox tests stay green without it.
+    if (project.findProperty("enableVosk")?.toString()?.toBoolean() == true) {
+        implementation("net.java.dev.jna:jna:5.13.0@aar")
+        implementation("com.alphacephei:vosk-android:0.3.47") {
+            exclude(group = "net.java.dev.jna", module = "jna")
+        }
     }
 
     testImplementation("junit:junit:4.13.2")

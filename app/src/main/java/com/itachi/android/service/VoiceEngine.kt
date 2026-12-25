@@ -70,13 +70,18 @@ data class VoiceUiState(
  * - Propagates `tool.isExternalUntrusted` taint into `sessionRun` on every Live tool call.
  */
 class AndroidVoiceEngine(
-    private val context: Context,
+    private val context: Context?,
     private val secrets: SecretsStore,
     private val settings: SettingsStore,
     private val usage: UsageTracker,
     private val onTranscriptReady: suspend (String) -> AssistantReply,
     private val onVoiceTurn: (fromOwner: Boolean, text: String, scene: com.itachi.android.core.mind.Scene?) -> Unit,
-    private val liveToolsProvider: (RunState) -> List<ToolSpec>
+    private val liveToolsProvider: (RunState) -> List<ToolSpec>,
+    private val voskStt: VoskSttEngine? = null,
+    private val mainThreadRunner: (((() -> Unit)) -> Unit)? = null,
+    private val micPermissionChecker: (() -> Boolean)? = null,
+    private val nativeListeningDelegate: ((fallbackNotice: String?, onSystemSpeechFallback: (() -> Unit)?) -> Unit)? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     companion object {
         private const val GEMINI_LIVE_WS =
@@ -84,18 +89,25 @@ class AndroidVoiceEngine(
         private const val GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-09-2025"
         private const val IN_RATE = 16000
         private const val OUT_RATE = 24000
+        private const val TOGGLE_DEBOUNCE_MS = 350L
     }
 
     private val errHandler = CoroutineExceptionHandler { _, err ->
         stopAll()
-        _state.value = _state.value.copy(caption = "语音引擎异常：${err.message ?: "已安全重置"}")
+        postOnMain {
+            _state.value = _state.value.copy(caption = "语音引擎异常：${err.message ?: "已安全重置"}")
+        }
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + errHandler)
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler? = runCatching {
+        Looper.getMainLooper()?.let { Handler(it) }
+    }.getOrNull()
     private val audioLock = Any()
+    private val lastToggleAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val voskSessionSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val _state = MutableStateFlow(
-        VoiceUiState(engineLabel = if (canUseGeminiLive()) "Gemini Live" else "系统原生语音")
+        VoiceUiState(engineLabel = resolveEngineLabel())
     )
     val state: StateFlow<VoiceUiState> = _state.asStateFlow()
 
@@ -108,48 +120,108 @@ class AndroidVoiceEngine(
     @Volatile private var sessionTools: List<ToolSpec> = emptyList()
 
     init {
-        tts = runCatching {
-            TextToSpeech(context.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    runCatching {
-                        tts?.language = Locale.SIMPLIFIED_CHINESE
-                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                            override fun onStart(utteranceId: String?) {
-                                _state.value = _state.value.copy(mode = VoiceMode.SPEAKING)
-                            }
-                            override fun onDone(utteranceId: String?) {
-                                _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
-                            }
-                            @Deprecated("Deprecated in Java")
-                            override fun onError(utteranceId: String?) {
-                                _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
-                            }
-                        })
+        val appCtx = runCatching { context?.applicationContext }.getOrNull()
+        tts = if (appCtx != null) {
+            runCatching {
+                TextToSpeech(appCtx) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        runCatching {
+                            tts?.language = Locale.SIMPLIFIED_CHINESE
+                            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                override fun onStart(utteranceId: String?) {
+                                    postOnMain {
+                                        _state.value = _state.value.copy(mode = VoiceMode.SPEAKING)
+                                    }
+                                }
+                                override fun onDone(utteranceId: String?) {
+                                    postOnMain {
+                                        _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
+                                    }
+                                }
+                                @Deprecated("Deprecated in Java")
+                                override fun onError(utteranceId: String?) {
+                                    postOnMain {
+                                        _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
+                                    }
+                                }
+                            })
+                        }
                     }
                 }
-            }
-        }.getOrNull()
+            }.getOrNull()
+        } else {
+            null
+        }
     }
 
-    fun hasMicPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private fun postOnMain(block: () -> Unit) {
+        val custom = mainThreadRunner
+        if (custom != null) {
+            custom(block)
+            return
+        }
+        val handler = mainHandler
+        if (handler != null) {
+            if (runCatching { Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)) {
+                block()
+            } else {
+                handler.post(block)
+            }
+        } else {
+            block()
+        }
+    }
+
+    private fun isVoskReadySafe(): Boolean =
+        try {
+            voskStt?.isModelReady() == true
+        } catch (_: Throwable) {
+            false
+        }
+
+    private fun resolveEngineLabel(): String = when {
+        canUseGeminiLive() -> "Gemini Live"
+        isVoskReadySafe() -> "Vosk 離線中文"
+        else -> "系统原生语音"
+    }
+
+    fun hasMicPermission(): Boolean {
+        micPermissionChecker?.let { return runCatching { it() }.getOrDefault(false) }
+        val ctx = context ?: return false
+        return try {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     fun canUseGeminiLive(): Boolean =
         settings.flag("voice.gemini_live", true) && secrets.has("gemini")
 
     fun toggleListening(onSystemSpeechFallback: (() -> Unit)? = null): Boolean {
+        val now = clockMs()
+        val prev = lastToggleAtMs.get()
+        if (now - prev in 0 until TOGGLE_DEBOUNCE_MS) {
+            return true
+        }
+        if (!lastToggleAtMs.compareAndSet(prev, now)) {
+            return true
+        }
+
         if (_state.value.mode != VoiceMode.IDLE || _state.value.liveConnected) {
             stopAll()
             return true
         }
         if (!hasMicPermission()) {
-            _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "请先授予麦克风权限后再开始语音对话。")
+            postOnMain {
+                _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "请先授予麦克风权限后再开始语音对话。")
+            }
             return false
         }
         if (canUseGeminiLive()) {
             startGeminiLive()
         } else {
-            startNativeListening(onSystemSpeechFallback)
+            startOfflineOrNativeListening(onSystemSpeechFallback)
         }
         return true
     }
@@ -157,15 +229,21 @@ class AndroidVoiceEngine(
     fun submitRecognizedText(heard: String) {
         val clean = heard.trim()
         if (clean.isBlank()) {
-            _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f, caption = "未识别到语音内容")
+            postOnMain {
+                _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f, caption = "未识别到语音内容")
+            }
             return
         }
-        onVoiceTurn(true, clean, null)
-        _state.value = _state.value.copy(mode = VoiceMode.THINKING, caption = clean, level = 0f)
+        postOnMain {
+            onVoiceTurn(true, clean, null)
+            _state.value = _state.value.copy(mode = VoiceMode.THINKING, caption = clean, level = 0f)
+        }
         scope.launch {
             val reply = runCatching { onTranscriptReady(clean) }
                 .getOrElse { AssistantReply("出错：${it.message}", ok = false) }
-            onVoiceTurn(false, reply.text, reply.scene)
+            postOnMain {
+                onVoiceTurn(false, reply.text, reply.scene)
+            }
             speakNative(reply.text)
         }
     }
@@ -173,12 +251,12 @@ class AndroidVoiceEngine(
     fun speakNative(text: String) {
         if (text.isBlank()) return
         val clean = text.take(400)
-        mainHandler.post {
+        postOnMain {
             _state.value = _state.value.copy(mode = VoiceMode.SPEAKING, caption = clean)
             val engine = tts
             if (engine == null) {
                 _state.value = _state.value.copy(mode = VoiceMode.IDLE, level = 0f)
-                return@post
+                return@postOnMain
             }
             val rc = runCatching {
                 engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "itachi_tts_${System.currentTimeMillis()}")
@@ -190,6 +268,11 @@ class AndroidVoiceEngine(
     }
 
     fun stopAll() {
+        voskSessionSeq.incrementAndGet()
+        try {
+            voskStt?.stopListening()
+        } catch (_: Throwable) {
+        }
         recordJob?.cancel()
         recordJob = null
         val ws = liveWs
@@ -203,54 +286,172 @@ class AndroidVoiceEngine(
             }
             audioTrack = null
         }
-        mainHandler.post {
+        postOnMain {
             runCatching { recognizer?.stopListening(); recognizer?.destroy() }
             recognizer = null
             runCatching { tts?.stop() }
+            _state.value = VoiceUiState(
+                mode = VoiceMode.IDLE,
+                liveConnected = false,
+                level = 0f,
+                caption = "",
+                engineLabel = resolveEngineLabel()
+            )
         }
-        _state.value = VoiceUiState(
-            mode = VoiceMode.IDLE,
-            liveConnected = false,
-            level = 0f,
-            caption = "",
-            engineLabel = if (canUseGeminiLive()) "Gemini Live" else "系统原生语音"
-        )
+    }
+
+    // -------------------- Priority 1: Vosk Offline STT -> Priority 2: Native STT -> Priority 3: System Dialog --------------------
+
+    private fun startOfflineOrNativeListening(onSystemSpeechFallback: (() -> Unit)? = null) {
+        if (isVoskReadySafe()) {
+            startVoskListening(onSystemSpeechFallback)
+        } else {
+            startNativeListening(
+                onSystemSpeechFallback = onSystemSpeechFallback,
+                fallbackNotice = "未偵測到離線語音模型，已切換系統語音"
+            )
+        }
+    }
+
+    private fun startVoskListening(onSystemSpeechFallback: (() -> Unit)? = null) {
+        val engine = voskStt
+        if (engine == null) {
+            startNativeListening(onSystemSpeechFallback, "未偵測到離線語音模型，已切換系統語音")
+            return
+        }
+        val sessionId = voskSessionSeq.incrementAndGet()
+        val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        postOnMain {
+            runCatching { tts?.stop() }
+            _state.value = VoiceUiState(
+                mode = VoiceMode.LISTENING,
+                liveConnected = false,
+                level = 0.2f,
+                caption = "離線中文語音傾聽中…",
+                engineLabel = "Vosk 離線中文"
+            )
+        }
+
+        // Launch Vosk AudioRecord initialization off the main thread so UI never stalls.
+        scope.launch {
+            try {
+                if (voskSessionSeq.get() != sessionId) return@launch
+                engine.startListening(
+                    onPartial = { partial ->
+                        if (voskSessionSeq.get() != sessionId || submitted.get()) return@startListening
+                        postOnMain {
+                            if (voskSessionSeq.get() == sessionId && _state.value.mode == VoiceMode.LISTENING) {
+                                _state.value = _state.value.copy(
+                                    mode = VoiceMode.LISTENING,
+                                    level = 0.45f,
+                                    caption = partial,
+                                    engineLabel = "Vosk 離線中文"
+                                )
+                            }
+                        }
+                    },
+                    onResult = { recognized ->
+                        if (voskSessionSeq.get() != sessionId) return@startListening
+                        if (!submitted.compareAndSet(false, true)) return@startListening
+                        try {
+                            engine.stopListening()
+                        } catch (_: Throwable) {
+                        }
+                        postOnMain {
+                            submitRecognizedText(recognized)
+                        }
+                    },
+                    onError = { errMsg ->
+                        if (voskSessionSeq.get() != sessionId || submitted.get()) return@startListening
+                        try {
+                            engine.stopListening()
+                        } catch (_: Throwable) {
+                        }
+                        postOnMain {
+                            if (voskSessionSeq.get() == sessionId && !submitted.get()) {
+                                startNativeListening(
+                                    onSystemSpeechFallback = onSystemSpeechFallback,
+                                    fallbackNotice = "離線語音啟動失敗（$errMsg），已切換系統語音"
+                                )
+                            }
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                if (voskSessionSeq.get() != sessionId || submitted.get()) return@launch
+                postOnMain {
+                    if (voskSessionSeq.get() == sessionId && !submitted.get()) {
+                        startNativeListening(
+                            onSystemSpeechFallback = onSystemSpeechFallback,
+                            fallbackNotice = "離線語音引擎異常（${t.message ?: t.javaClass.simpleName}），已切換系統語音"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // -------------------- Native Android STT --------------------
 
-    private fun startNativeListening(onSystemSpeechFallback: (() -> Unit)? = null) {
-        mainHandler.post {
+    private fun startNativeListening(
+        onSystemSpeechFallback: (() -> Unit)? = null,
+        fallbackNotice: String? = null
+    ) {
+        val delegate = nativeListeningDelegate
+        if (delegate != null) {
+            postOnMain {
+                _state.value = VoiceUiState(
+                    mode = VoiceMode.LISTENING,
+                    engineLabel = "系统原生语音",
+                    caption = fallbackNotice ?: "正在聆听，请说话…"
+                )
+                delegate(fallbackNotice, onSystemSpeechFallback)
+            }
+            return
+        }
+        postOnMain {
             if (!hasMicPermission()) {
                 _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "缺少麦克风权限。")
-                return@post
+                return@postOnMain
             }
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            val ctx = context
+            if (ctx == null || !runCatching { SpeechRecognizer.isRecognitionAvailable(ctx) }.getOrDefault(false)) {
                 if (onSystemSpeechFallback != null) {
-                    _state.value = _state.value.copy(mode = VoiceMode.LISTENING, caption = "正在拉起系统语音输入…")
+                    val notice = fallbackNotice?.let { "$it，正在拉起系统语音输入…" } ?: "正在拉起系统语音输入…"
+                    _state.value = _state.value.copy(mode = VoiceMode.LISTENING, engineLabel = "系统原生语音", caption = notice)
                     onSystemSpeechFallback()
                 } else {
-                    _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "未检测到系统语音识别服务，请在系统设置开启语音输入。")
+                    _state.value = _state.value.copy(
+                        mode = VoiceMode.IDLE,
+                        engineLabel = "系统原生语音",
+                        caption = fallbackNotice ?: "未检测到系统语音识别服务，请在系统设置开启语音输入。"
+                    )
                 }
-                return@post
+                return@postOnMain
             }
             runCatching { tts?.stop() }
             runCatching { recognizer?.destroy() }
-            val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context.applicationContext) }.getOrNull()
+            val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(ctx.applicationContext) }.getOrNull()
             if (sr == null) {
                 if (onSystemSpeechFallback != null) {
                     onSystemSpeechFallback()
                 } else {
                     _state.value = _state.value.copy(mode = VoiceMode.IDLE, caption = "无法初始化系统语音识别器。")
                 }
-                return@post
+                return@postOnMain
             }
             recognizer = sr
-            _state.value = VoiceUiState(mode = VoiceMode.LISTENING, engineLabel = "系统原生语音", caption = "正在聆听，请说话…")
+            _state.value = VoiceUiState(
+                mode = VoiceMode.LISTENING,
+                engineLabel = "系统原生语音",
+                caption = fallbackNotice ?: "正在聆听，请说话…"
+            )
 
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    _state.value = _state.value.copy(mode = VoiceMode.LISTENING, caption = "麦克风已就绪，请说话…")
+                    val readyText = if (fallbackNotice != null) "$fallbackNotice · 请说话…" else "麦克风已就绪，请说话…"
+                    _state.value = _state.value.copy(mode = VoiceMode.LISTENING, caption = readyText)
                 }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {
@@ -316,7 +517,7 @@ class AndroidVoiceEngine(
         }
         val key = secrets.get("gemini")
         if (key.isNullOrBlank()) {
-            startNativeListening()
+            startOfflineOrNativeListening()
             return
         }
         val allowPrivate = settings.flag("cloud.private", false)
@@ -568,5 +769,16 @@ class AndroidVoiceEngine(
             i += 2
         }
         return if (count == 0) 0f else sqrt(sum / count).toFloat()
+    }
+
+    fun release() {
+        try {
+            stopAll()
+        } catch (_: Throwable) {
+        }
+        postOnMain {
+            runCatching { tts?.shutdown() }
+            tts = null
+        }
     }
 }

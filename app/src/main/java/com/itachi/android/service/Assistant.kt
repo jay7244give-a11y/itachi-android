@@ -85,7 +85,8 @@ class Assistant(
     private val onStopRequested: () -> Unit = {},
     private val onStateChanged: () -> Unit = {},
     private val onAutoDeep: (Boolean) -> Unit = {},
-    private val localLlama: LocalLlamaMind? = null
+    private val localLlama: LocalLlamaMind? = null,
+    private val voskStt: VoskSttEngine? = null
 ) {
     private val turnLock = Mutex()
     private val undoLock = Any()
@@ -517,10 +518,17 @@ class Assistant(
                     else -> "未配置 / 不可用"
                 }
                 val autoDeepOn = settings.flag("router.auto_deep", true)
+                val voskReady = try {
+                    voskStt?.isModelReady() == true
+                } catch (_: Throwable) {
+                    false
+                }
+                val voskDesc = if (voskReady) "已就緒" else "未安裝（使用系統語音回退）"
                 val items = listOf(
                     FactItem("当前引擎", activeSummary),
                     FactItem("端侧 GGUF", localDesc),
                     FactItem("云端 AI", cloudDesc),
+                    FactItem("離線語音 (Vosk)", voskDesc),
                     FactItem("智能路由", if (autoDeepOn) "零延迟本地粘性路由（自动深焦已开启）" else "仅本机快车道 + 手动深焦"),
                     FactItem("隐私闸门", if (cloudMind.isPrivate) "已授权在线 AI 查看私密内容" else "严格隔离（私密数据仅留本机）"),
                     FactItem("无障碍操控", if (hands.isAccessibilityReady()) "已启用" else "未启用"),
@@ -528,7 +536,7 @@ class Assistant(
                     FactItem("防篡改账本", if (brokenSeq == null) "校验通过（共 $totalCount 条无篡改）" else "警告：第 $brokenSeq 条异常！")
                 )
                 val ver = com.itachi.android.BuildConfig.VERSION_NAME
-                AssistantReply("ITACHI $ver 运行正常，当前引擎：$activeSummary；防篡改审计账本${if (brokenSeq == null) "完整（共 $totalCount 条）" else "异常"}。", Scene("knowledge", listOf(ScenePart.Headline("系统自检", "ITACHI $ver"), ScenePart.Facts(items))).checked(), intent = "status")
+                AssistantReply("ITACHI $ver 运行正常，当前引擎：$activeSummary；離線語音 (Vosk)：$voskDesc；防篡改审计账本${if (brokenSeq == null) "完整（共 $totalCount 条）" else "异常"}。", Scene("knowledge", listOf(ScenePart.Headline("系统自检", "ITACHI $ver"), ScenePart.Facts(items))).checked(), intent = "status")
             }
             "help" -> {
                 val cmds = listOf(

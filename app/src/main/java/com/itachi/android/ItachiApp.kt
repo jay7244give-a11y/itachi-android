@@ -25,6 +25,7 @@ import com.itachi.android.service.OfflineModelManager
 import com.itachi.android.service.ReminderStore
 import com.itachi.android.service.ToolRegistry
 import com.itachi.android.service.UsageTracker
+import com.itachi.android.service.VoskSttEngine
 import com.itachi.android.service.WorkflowMacro
 import com.itachi.android.service.WorkflowStore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,6 +69,7 @@ class ItachiContainer(app: Application) {
     val localLlama = LocalLlamaMind(settings, offlineModels)
     val cloudMind = CloudMind(settings, secrets, usage)
     val cortex = Cortex { listOf(localLlama, cloudMind) }
+    val voskStt = VoskSttEngine(app)
 
     private val uiTurnSeq = AtomicLong(1L)
 
@@ -113,7 +115,8 @@ class ItachiContainer(app: Application) {
         onStopRequested = { voice.stopAll() },
         onStateChanged = { refreshReactiveState() },
         onAutoDeep = { _autoDeepActive.value = it },
-        localLlama = localLlama
+        localLlama = localLlama,
+        voskStt = voskStt
     )
 
     val voice: AndroidVoiceEngine = AndroidVoiceEngine(
@@ -150,7 +153,8 @@ class ItachiContainer(app: Application) {
                     refreshReactiveState()
                 }
             )
-        }
+        },
+        voskStt = voskStt
     )
 
     init {
@@ -162,6 +166,8 @@ class ItachiContainer(app: Application) {
         _turns.value = hydrated
         refreshReactiveState()
         runCatching { DailyBackupWorker.schedule(app) }
+        // Non-blocking background preload of offline Vosk model if already unpacked on device/assets.
+        runCatching { voskStt.loadModel() }
     }
 
     fun appendTurn(fromOwner: Boolean, text: String, scene: Scene? = null, deep: Boolean = false) {
@@ -189,6 +195,17 @@ class ItachiContainer(app: Application) {
         refreshReactiveState()
         appendTurn(false, "紧急停止已解除，ITACHI 恢复工作。")
     }
+
+    fun release() {
+        try {
+            voice.release()
+        } catch (_: Throwable) {
+        }
+        try {
+            voskStt.release()
+        } catch (_: Throwable) {
+        }
+    }
 }
 
 class ItachiApp : Application() {
@@ -198,5 +215,15 @@ class ItachiApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = ItachiContainer(this)
+    }
+
+    override fun onTerminate() {
+        if (::container.isInitialized) {
+            try {
+                container.release()
+            } catch (_: Throwable) {
+            }
+        }
+        super.onTerminate()
     }
 }

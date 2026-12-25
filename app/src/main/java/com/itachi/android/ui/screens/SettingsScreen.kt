@@ -292,7 +292,7 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(Modifier.weight(1f)) {
                             Text("优先使用 Gemini Live 原生实时语音", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text("需已填写 Gemini Key；未填写或关闭时自动使用安卓原生语音识别与 TTS。", color = ItachiColors.MutedText, fontSize = 11.sp)
+                            Text("需已填写 Gemini Key；未填写或关闭时自动使用离线 Vosk 或安卓原生语音识别与 TTS。", color = ItachiColors.MutedText, fontSize = 11.sp)
                         }
                         Switch(
                             checked = geminiLiveOn,
@@ -301,6 +301,35 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
                                 container.settings.set("voice.gemini_live", it.toString(), Origin.OWNER)
                             }
                         )
+                    }
+                    val voskStatus by container.voskStt.status.collectAsState()
+                    val voskReady = voskStatus.state == com.itachi.android.service.VoskSttState.READY ||
+                        voskStatus.state == com.itachi.android.service.VoskSttState.LISTENING
+                    val voskLoading = voskStatus.state == com.itachi.android.service.VoskSttState.LOADING
+                    val voskDesc = when {
+                        voskReady -> "已就緒"
+                        voskLoading -> "正在載入模型…"
+                        else -> "未安裝模型（需放置於 files/vosk/vosk-model-small-cn-0.22）"
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Vosk 離線中文語音", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                voskDesc,
+                                color = if (voskReady) ItachiColors.GoodGreen else ItachiColors.MutedText,
+                                fontSize = 11.sp
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { container.voskStt.loadModel() },
+                            enabled = !voskLoading
+                        ) {
+                            Text(if (voskLoading) "檢查中…" else "重新檢查模型", fontSize = 12.sp)
+                        }
                     }
                 }
             }

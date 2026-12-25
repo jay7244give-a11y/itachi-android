@@ -26,8 +26,8 @@ jobs:
         with:
           gradle-version: '8.8'
 
-      - name: Run unit tests and assemble Debug APK with llama.cpp
-        run: gradle testDebugUnitTest assembleDebug -PenableLocalLlama=true --no-daemon
+      - name: Run unit tests and assemble Debug APK with llama.cpp + Vosk
+        run: gradle testDebugUnitTest assembleDebug -PenableLocalLlama=true -PenableVosk=true --no-daemon
 
       - name: Compute APK metadata
         id: meta
