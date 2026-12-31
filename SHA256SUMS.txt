@@ -1,1 +1,1 @@
-462784a00045ad4a9dd174d83f0dd2f520f5714ddb9a6f06451a6c715192e2e7  ITACHI-0.9.6-android-debug.apk
+ff2bb5b8e111b96fcb1c2f6207d4861948e7a1dd7523d9c70ebe1a9b0be807ca  ITACHI-0.9.7-android-debug.apk
