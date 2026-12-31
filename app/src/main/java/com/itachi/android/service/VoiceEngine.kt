@@ -81,9 +81,11 @@ class AndroidVoiceEngine(
     private val mainThreadRunner: (((() -> Unit)) -> Unit)? = null,
     private val micPermissionChecker: (() -> Boolean)? = null,
     private val nativeListeningDelegate: ((fallbackNotice: String?, onSystemSpeechFallback: (() -> Unit)?) -> Unit)? = null,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val sherpaStt: SherpaOnnxSttEngine? = null
 ) {
     companion object {
+        const val SETTING_STT_PROVIDER = "stt.provider"
         private const val GEMINI_LIVE_WS =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         private const val GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-09-2025"
@@ -105,6 +107,7 @@ class AndroidVoiceEngine(
     private val audioLock = Any()
     private val lastToggleAtMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val voskSessionSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var activeOfflineProvider: SttProviderType? = null
 
     private val _state = MutableStateFlow(
         VoiceUiState(engineLabel = resolveEngineLabel())
@@ -152,18 +155,20 @@ class AndroidVoiceEngine(
         } else {
             null
         }
-        // Keep idle engineLabel synced immediately when Vosk finishes downloading/reloading or deleting.
+        // Keep idle engineLabel synced immediately when Vosk or Sherpa-ONNX finishes downloading/reloading or deleting.
         voskStt?.let { engine ->
             scope.launch {
                 engine.status.collect { st ->
                     if (st.state == VoskSttState.RELEASED) return@collect
-                    val label = runCatching { resolveEngineLabel() }.getOrNull() ?: return@collect
-                    postOnMain {
-                        val cur = _state.value
-                        if (cur.mode == VoiceMode.IDLE && !cur.liveConnected && cur.engineLabel != label) {
-                            _state.value = cur.copy(engineLabel = label)
-                        }
-                    }
+                    refreshEngineLabel()
+                }
+            }
+        }
+        sherpaStt?.let { engine ->
+            scope.launch {
+                engine.status.collect { st ->
+                    if (st.state == SherpaSttState.RELEASED) return@collect
+                    refreshEngineLabel()
                 }
             }
         }
@@ -187,6 +192,27 @@ class AndroidVoiceEngine(
         }
     }
 
+    fun selectedSttProvider(): SttProviderType =
+        runCatching { SttProviderType.fromId(settings.get(SETTING_STT_PROVIDER, SttProviderType.AUTO.id)) }
+            .getOrDefault(SttProviderType.AUTO)
+
+    fun refreshEngineLabel() {
+        val label = runCatching { resolveEngineLabel() }.getOrNull() ?: return
+        postOnMain {
+            val cur = _state.value
+            if (cur.mode == VoiceMode.IDLE && !cur.liveConnected && cur.engineLabel != label) {
+                _state.value = cur.copy(engineLabel = label)
+            }
+        }
+    }
+
+    private fun isSherpaReadySafe(): Boolean =
+        try {
+            sherpaStt?.isModelReady() == true
+        } catch (_: Throwable) {
+            false
+        }
+
     private fun isVoskReadySafe(): Boolean =
         try {
             voskStt?.isModelReady() == true
@@ -196,8 +222,23 @@ class AndroidVoiceEngine(
 
     private fun resolveEngineLabel(): String = when {
         canUseGeminiLive() -> "Gemini Live"
-        isVoskReadySafe() -> "Vosk 離線中文"
-        else -> "系统原生语音"
+        else -> when (selectedSttProvider()) {
+            SttProviderType.SHERPA_ONNX -> when {
+                isSherpaReadySafe() -> "Sherpa-ONNX 串流中文"
+                isVoskReadySafe() -> "Vosk 離線中文"
+                else -> "系统原生语音"
+            }
+            SttProviderType.VOSK -> when {
+                isVoskReadySafe() -> "Vosk 離線中文"
+                else -> "系统原生语音"
+            }
+            SttProviderType.SYSTEM -> "系统原生语音"
+            SttProviderType.AUTO -> when {
+                isSherpaReadySafe() -> "Sherpa-ONNX 串流中文"
+                isVoskReadySafe() -> "Vosk 離線中文"
+                else -> "系统原生语音"
+            }
+        }
     }
 
     fun hasMicPermission(): Boolean {
@@ -223,7 +264,17 @@ class AndroidVoiceEngine(
             return true
         }
 
-        if (_state.value.mode != VoiceMode.IDLE || _state.value.liveConnected) {
+        val cur = _state.value
+        if (cur.mode != VoiceMode.IDLE || cur.liveConnected) {
+            if (cur.mode == VoiceMode.LISTENING && !cur.liveConnected && activeOfflineProvider == SttProviderType.SHERPA_ONNX) {
+                activeOfflineProvider = null
+                try {
+                    sherpaStt?.stopListening()
+                } catch (_: Throwable) {
+                    stopAll()
+                }
+                return true
+            }
             stopAll()
             return true
         }
@@ -284,6 +335,11 @@ class AndroidVoiceEngine(
 
     fun stopAll() {
         voskSessionSeq.incrementAndGet()
+        activeOfflineProvider = null
+        try {
+            sherpaStt?.stopListening()
+        } catch (_: Throwable) {
+        }
         try {
             voskStt?.stopListening()
         } catch (_: Throwable) {
@@ -315,20 +371,160 @@ class AndroidVoiceEngine(
         }
     }
 
-    // -------------------- Priority 1: Vosk Offline STT -> Priority 2: Native STT -> Priority 3: System Dialog --------------------
+    // -------------------- Offline STT Chain: Sherpa-ONNX -> Vosk -> Native STT -> System Dialog --------------------
 
     private fun startOfflineOrNativeListening(onSystemSpeechFallback: (() -> Unit)? = null) {
-        if (isVoskReadySafe()) {
-            startVoskListening(onSystemSpeechFallback)
+        when (selectedSttProvider()) {
+            SttProviderType.SHERPA_ONNX -> {
+                when {
+                    isSherpaReadySafe() -> startSherpaListening(onSystemSpeechFallback, allowVoskFallback = true)
+                    isVoskReadySafe() -> startVoskListening(
+                        onSystemSpeechFallback = onSystemSpeechFallback,
+                        initialCaption = "Sherpa-ONNX 模型未就緒，已自動降級至 Vosk 離線中文…"
+                    )
+                    else -> startNativeListening(
+                        onSystemSpeechFallback = onSystemSpeechFallback,
+                        fallbackNotice = "未偵測到 Sherpa-ONNX 模型，已切換系統語音"
+                    )
+                }
+            }
+            SttProviderType.AUTO -> {
+                when {
+                    isSherpaReadySafe() -> startSherpaListening(onSystemSpeechFallback, allowVoskFallback = true)
+                    isVoskReadySafe() -> startVoskListening(onSystemSpeechFallback)
+                    else -> startNativeListening(
+                        onSystemSpeechFallback = onSystemSpeechFallback,
+                        fallbackNotice = "未偵測到離線語音模型，已切換系統語音"
+                    )
+                }
+            }
+            SttProviderType.VOSK -> {
+                if (isVoskReadySafe()) {
+                    startVoskListening(onSystemSpeechFallback)
+                } else {
+                    startNativeListening(
+                        onSystemSpeechFallback = onSystemSpeechFallback,
+                        fallbackNotice = "未偵測到離線語音模型，已切換系統語音"
+                    )
+                }
+            }
+            SttProviderType.SYSTEM -> {
+                startNativeListening(
+                    onSystemSpeechFallback = onSystemSpeechFallback,
+                    fallbackNotice = null
+                )
+            }
+        }
+    }
+
+    private fun startSherpaListening(
+        onSystemSpeechFallback: (() -> Unit)? = null,
+        allowVoskFallback: Boolean = true
+    ) {
+        val engine = sherpaStt
+        if (engine == null) {
+            degradeFromSherpa("Sherpa-ONNX 引擎未初始化", onSystemSpeechFallback, allowVoskFallback)
+            return
+        }
+        val sessionId = voskSessionSeq.incrementAndGet()
+        val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
+        activeOfflineProvider = SttProviderType.SHERPA_ONNX
+
+        postOnMain {
+            runCatching { tts?.stop() }
+            _state.value = VoiceUiState(
+                mode = VoiceMode.LISTENING,
+                liveConnected = false,
+                level = 0.25f,
+                caption = "Sherpa-ONNX 串流中文傾聽中…",
+                engineLabel = "Sherpa-ONNX 串流中文"
+            )
+        }
+
+        // Launch AudioRecord & ONNX OnlineStream off the UI thread; switch UI updates back via postOnMain.
+        scope.launch {
+            try {
+                if (voskSessionSeq.get() != sessionId) return@launch
+                engine.startListening(
+                    onPartial = { partial ->
+                        if (voskSessionSeq.get() != sessionId || submitted.get()) return@startListening
+                        postOnMain {
+                            if (voskSessionSeq.get() == sessionId && _state.value.mode == VoiceMode.LISTENING) {
+                                _state.value = _state.value.copy(
+                                    mode = VoiceMode.LISTENING,
+                                    level = 0.55f,
+                                    caption = partial,
+                                    engineLabel = "Sherpa-ONNX 串流中文"
+                                )
+                            }
+                        }
+                    },
+                    onResult = { recognized ->
+                        if (voskSessionSeq.get() != sessionId) return@startListening
+                        if (!submitted.compareAndSet(false, true)) return@startListening
+                        if (activeOfflineProvider == SttProviderType.SHERPA_ONNX) {
+                            activeOfflineProvider = null
+                        }
+                        postOnMain {
+                            submitRecognizedText(recognized)
+                        }
+                    },
+                    onError = { errMsg ->
+                        if (voskSessionSeq.get() != sessionId || submitted.get()) return@startListening
+                        if (activeOfflineProvider == SttProviderType.SHERPA_ONNX) {
+                            activeOfflineProvider = null
+                        }
+                        try {
+                            engine.stopListening()
+                        } catch (_: Throwable) {
+                        }
+                        postOnMain {
+                            if (voskSessionSeq.get() == sessionId && !submitted.get()) {
+                                degradeFromSherpa(errMsg, onSystemSpeechFallback, allowVoskFallback)
+                            }
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                if (voskSessionSeq.get() != sessionId || submitted.get()) return@launch
+                if (activeOfflineProvider == SttProviderType.SHERPA_ONNX) {
+                    activeOfflineProvider = null
+                }
+                postOnMain {
+                    if (voskSessionSeq.get() == sessionId && !submitted.get()) {
+                        degradeFromSherpa(
+                            t.message ?: t.javaClass.simpleName,
+                            onSystemSpeechFallback,
+                            allowVoskFallback
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun degradeFromSherpa(
+        reason: String,
+        onSystemSpeechFallback: (() -> Unit)?,
+        allowVoskFallback: Boolean
+    ) {
+        if (allowVoskFallback && isVoskReadySafe()) {
+            startVoskListening(
+                onSystemSpeechFallback = onSystemSpeechFallback,
+                initialCaption = "Sherpa-ONNX 失敗（$reason），已降級至 Vosk 離線語音…"
+            )
         } else {
             startNativeListening(
                 onSystemSpeechFallback = onSystemSpeechFallback,
-                fallbackNotice = "未偵測到離線語音模型，已切換系統語音"
+                fallbackNotice = "Sherpa-ONNX 啟動失敗（$reason），已切換系統語音"
             )
         }
     }
 
-    private fun startVoskListening(onSystemSpeechFallback: (() -> Unit)? = null) {
+    private fun startVoskListening(
+        onSystemSpeechFallback: (() -> Unit)? = null,
+        initialCaption: String = "離線中文語音傾聽中…"
+    ) {
         val engine = voskStt
         if (engine == null) {
             startNativeListening(onSystemSpeechFallback, "未偵測到離線語音模型，已切換系統語音")
@@ -336,6 +532,7 @@ class AndroidVoiceEngine(
         }
         val sessionId = voskSessionSeq.incrementAndGet()
         val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
+        activeOfflineProvider = SttProviderType.VOSK
 
         postOnMain {
             runCatching { tts?.stop() }
@@ -343,7 +540,7 @@ class AndroidVoiceEngine(
                 mode = VoiceMode.LISTENING,
                 liveConnected = false,
                 level = 0.2f,
-                caption = "離線中文語音傾聽中…",
+                caption = initialCaption,
                 engineLabel = "Vosk 離線中文"
             )
         }
@@ -369,6 +566,9 @@ class AndroidVoiceEngine(
                     onResult = { recognized ->
                         if (voskSessionSeq.get() != sessionId) return@startListening
                         if (!submitted.compareAndSet(false, true)) return@startListening
+                        if (activeOfflineProvider == SttProviderType.VOSK) {
+                            activeOfflineProvider = null
+                        }
                         try {
                             engine.stopListening()
                         } catch (_: Throwable) {
@@ -379,6 +579,9 @@ class AndroidVoiceEngine(
                     },
                     onError = { errMsg ->
                         if (voskSessionSeq.get() != sessionId || submitted.get()) return@startListening
+                        if (activeOfflineProvider == SttProviderType.VOSK) {
+                            activeOfflineProvider = null
+                        }
                         try {
                             engine.stopListening()
                         } catch (_: Throwable) {
@@ -395,6 +598,9 @@ class AndroidVoiceEngine(
                 )
             } catch (t: Throwable) {
                 if (voskSessionSeq.get() != sessionId || submitted.get()) return@launch
+                if (activeOfflineProvider == SttProviderType.VOSK) {
+                    activeOfflineProvider = null
+                }
                 postOnMain {
                     if (voskSessionSeq.get() == sessionId && !submitted.get()) {
                         startNativeListening(

@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -27,6 +28,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -59,7 +61,8 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     container: ItachiContainer,
     onPickChatImportJson: () -> Unit,
-    onExportSignedLedger: () -> Unit
+    onExportSignedLedger: () -> Unit,
+    onImportSherpaModel: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,7 +93,7 @@ fun SettingsScreen(
         }
 
         when (section) {
-            0 -> AiProviderSettingsTab(container, scope)
+            0 -> AiProviderSettingsTab(container, scope, onImportSherpaModel)
             1 -> OfflineGgufSettingsTab(container, scope)
             2 -> PermissionsAndOverlayTab(container, context, onPickChatImportJson)
             3 -> AuditLedgerTab(container, onExportSignedLedger)
@@ -99,7 +102,11 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.coroutines.CoroutineScope) {
+private fun AiProviderSettingsTab(
+    container: ItachiContainer,
+    scope: kotlinx.coroutines.CoroutineScope,
+    onImportSherpaModel: () -> Unit
+) {
     var selectedId by remember { mutableStateOf(container.settings.get("cloud.provider", "gemini")) }
     val provider = AiProvider.of(selectedId) ?: AiProvider.all.first()
     var keyInput by remember(selectedId) { mutableStateOf("") } // Clears unsaved key when switching providers!
@@ -292,16 +299,255 @@ private fun AiProviderSettingsTab(container: ItachiContainer, scope: kotlinx.cor
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(Modifier.weight(1f)) {
                             Text("优先使用 Gemini Live 原生实时语音", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text("需已填写 Gemini Key；未填写或关闭时自动使用离线 Vosk 或安卓原生语音识别与 TTS。", color = ItachiColors.MutedText, fontSize = 11.sp)
+                            Text("需已填写 Gemini Key；未填写或关闭时自动使用 Sherpa-ONNX、Vosk 或安卓原生语音识别与 TTS。", color = ItachiColors.MutedText, fontSize = 11.sp)
                         }
                         Switch(
                             checked = geminiLiveOn,
                             onCheckedChange = {
                                 geminiLiveOn = it
                                 container.settings.set("voice.gemini_live", it.toString(), Origin.OWNER)
+                                container.voice.refreshEngineLabel()
                             }
                         )
                     }
+
+                    var selectedSttProvider by remember {
+                        mutableStateOf(container.voice.selectedSttProvider())
+                    }
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("離線語音辨識引擎", color = ItachiColors.CyanBright, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "選擇預設語音辨識引擎（若所選離線模型尚未就緒，將自動安全降級至可用引擎）。",
+                            color = ItachiColors.MutedText,
+                            fontSize = 11.sp
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            com.itachi.android.service.SttProviderType.entries.forEach { sttType ->
+                                FilterChip(
+                                    selected = selectedSttProvider == sttType,
+                                    onClick = {
+                                        selectedSttProvider = sttType
+                                        container.settings.set(
+                                            com.itachi.android.service.AndroidVoiceEngine.SETTING_STT_PROVIDER,
+                                            sttType.id,
+                                            Origin.OWNER
+                                        )
+                                        container.voice.refreshEngineLabel()
+                                    },
+                                    label = { Text(sttType.label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+
+                    val sherpaStatus by container.sherpaStt.status.collectAsState()
+                    val sherpaDlState by container.sherpaStt.downloadState.collectAsState()
+                    val sherpaModels by container.sherpaStt.installedModels.collectAsState()
+                    val sherpaSelectedId by container.sherpaStt.selectedModelId.collectAsState()
+                    val sherpaReady = sherpaStatus.state == com.itachi.android.service.SherpaSttState.READY ||
+                        sherpaStatus.state == com.itachi.android.service.SherpaSttState.LISTENING
+                    val sherpaLoading = sherpaStatus.state == com.itachi.android.service.SherpaSttState.LOADING
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Sherpa-ONNX 串流中文離線語音", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        when (val dl = sherpaDlState) {
+                            is com.itachi.android.service.SherpaDownloadState.Downloading -> {
+                                val dlMb = dl.downloadedBytes / (1024.0 * 1024.0)
+                                val totalLabel = if (dl.totalBytes > 0L) {
+                                    "%.1f MB".format(dl.totalBytes / (1024.0 * 1024.0))
+                                } else {
+                                    "~52 MB"
+                                }
+                                Text(
+                                    "正在下載 Sherpa-ONNX 串流中文模型：${dl.progress}%（${"%.1f".format(dlMb)} / $totalLabel）",
+                                    color = ItachiColors.CyanBright,
+                                    fontSize = 11.sp
+                                )
+                                LinearProgressIndicator(
+                                    progress = { (dl.progress / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = ItachiColors.Cyan
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = {}, enabled = false) {
+                                        Text("下載中 ${dl.progress}%", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(onClick = { container.sherpaStt.cancelDownload() }) {
+                                        Text("取消下載", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+
+                            is com.itachi.android.service.SherpaDownloadState.Extracting -> {
+                                Text("正在安全解壓縮並初始化 Sherpa-ONNX 模型…", color = ItachiColors.DeepGold, fontSize = 11.sp)
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = ItachiColors.DeepGold
+                                )
+                            }
+
+                            is com.itachi.android.service.SherpaDownloadState.Error -> {
+                                Text(dl.message, color = ItachiColors.AlertRed, fontSize = 11.sp)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = { container.sherpaStt.downloadAndInstallModel() },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ItachiColors.Cyan,
+                                            contentColor = ItachiColors.Obsidian
+                                        )
+                                    ) { Text("重試下載", fontSize = 12.sp) }
+                                    OutlinedButton(onClick = onImportSherpaModel) {
+                                        Text("匯入 .tar.bz2 / .zip", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { container.sherpaStt.loadModel() },
+                                        enabled = !sherpaLoading
+                                    ) { Text("重新檢查", fontSize = 12.sp) }
+                                }
+                            }
+
+                            else -> {
+                                if (sherpaLoading) {
+                                    Text("正在初始化 Sherpa-ONNX 串流辨識器…", color = ItachiColors.DeepGold, fontSize = 11.sp)
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = ItachiColors.DeepGold
+                                    )
+                                } else {
+                                    if (sherpaReady) {
+                                        Text(
+                                            "● Sherpa-ONNX 已就緒：${sherpaStatus.activeModelName}",
+                                            color = ItachiColors.GoodGreen,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    } else {
+                                        Text(
+                                            if (sherpaStatus.state == com.itachi.android.service.SherpaSttState.ERROR) {
+                                                sherpaStatus.message
+                                            } else {
+                                                "支援 Paraformer / Zipformer 串流中文模型（放置於 files/sherpa-onnx/，或一鍵下載 / 匯入本機模型包）"
+                                            },
+                                            color = if (sherpaStatus.state == com.itachi.android.service.SherpaSttState.ERROR) ItachiColors.AlertRed else ItachiColors.MutedText,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { container.sherpaStt.downloadAndInstallModel() },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = ItachiColors.Cyan,
+                                                contentColor = ItachiColors.Obsidian
+                                            )
+                                        ) {
+                                            Text(
+                                                if (sherpaModels.isEmpty()) "一鍵下載串流中文 (~52 MB)" else "下載官方 Zipformer",
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                        OutlinedButton(onClick = onImportSherpaModel) {
+                                            Text("匯入 .tar.bz2 / .zip", fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(onClick = { container.sherpaStt.loadModel() }) {
+                                            Text("重新檢查", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (sherpaModels.isNotEmpty()) {
+                            sherpaModels.forEach { model ->
+                                val isDefault = model.id == sherpaSelectedId ||
+                                    (sherpaSelectedId.isBlank() && model.id == sherpaStatus.activeModelId)
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = ItachiColors.Obsidian.copy(alpha = 0.55f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isDefault) ItachiColors.GoodGreen.copy(alpha = 0.65f) else ItachiColors.GlassBorder
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    model.name,
+                                                    color = ItachiColors.IceText,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                Text(
+                                                    "${model.architecture.label} · ${"%.1f".format(model.sizeMb)} MB",
+                                                    color = ItachiColors.MutedText,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                            if (isDefault) {
+                                                Text(
+                                                    "● 目前預設",
+                                                    color = ItachiColors.GoodGreen,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (!isDefault) {
+                                                Button(
+                                                    onClick = {
+                                                        container.sherpaStt.selectDefaultModel(model.id)
+                                                        selectedSttProvider = com.itachi.android.service.SttProviderType.SHERPA_ONNX
+                                                        container.settings.set(
+                                                            com.itachi.android.service.AndroidVoiceEngine.SETTING_STT_PROVIDER,
+                                                            com.itachi.android.service.SttProviderType.SHERPA_ONNX.id,
+                                                            Origin.OWNER
+                                                        )
+                                                        container.voice.refreshEngineLabel()
+                                                    },
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = ItachiColors.Cyan,
+                                                        contentColor = ItachiColors.Obsidian
+                                                    )
+                                                ) { Text("設為預設", fontSize = 11.sp) }
+                                            }
+                                            OutlinedButton(
+                                                onClick = { container.sherpaStt.deleteModel(model.id) }
+                                            ) {
+                                                Text("刪除", fontSize = 11.sp, color = ItachiColors.AlertRed)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     val voskStatus by container.voskStt.status.collectAsState()
                     val voskDlState by container.voskStt.downloadState.collectAsState()
                     val voskReady = voskStatus.state == com.itachi.android.service.VoskSttState.READY ||
@@ -694,10 +940,20 @@ private fun PermissionsAndOverlayTab(
     onPickChatImportJson: () -> Unit
 ) {
     var autonomy by remember { mutableStateOf(container.guardian.mode) }
-    var overlayRunning by remember { mutableStateOf(FloatingCockpitService.isRunning) }
+    val overlayRunning by FloatingCockpitService.runningFlow.collectAsState()
+    var autoShowInBackground by remember { mutableStateOf(container.settings.flag("overlay.auto_background", false)) }
     var accReady by remember { mutableStateOf(container.hands.isAccessibilityReady()) }
     var canOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var chatCount by remember { mutableStateOf(container.chats.count()) }
+    var showOverlayPermissionDialog by remember { mutableStateOf(false) }
+
+    fun openOverlayPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(intent) }
+    }
 
     // Pro Audit Fix: refresh live permission & import status whenever user returns from Android Settings!
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -706,12 +962,40 @@ private fun PermissionsAndOverlayTab(
             if (event == Lifecycle.Event.ON_RESUME) {
                 accReady = container.hands.isAccessibilityReady()
                 canOverlay = Settings.canDrawOverlays(context)
-                overlayRunning = FloatingCockpitService.isRunning
                 chatCount = container.chats.count()
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    if (showOverlayPermissionDialog) {
+        AlertDialog(
+            onDismissRequest = { showOverlayPermissionDialog = false },
+            containerColor = ItachiColors.GlassCard,
+            title = { Text("需要「顯示在其他應用程式上層」權限", color = ItachiColors.IceText, fontSize = 16.sp) },
+            text = {
+                Text(
+                    "啟用「懸浮之眼（Floating Oculus Iris）」需要系統懸浮窗權限，授權後即可在其他 App 畫面上短按語音對話、長按展開全介面、拖曳自動貼邊。",
+                    color = ItachiColors.MutedText,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showOverlayPermissionDialog = false
+                        openOverlayPermissionSettings()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ItachiColors.Cyan, contentColor = ItachiColors.Obsidian)
+                ) { Text("前往開啟權限") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOverlayPermissionDialog = false }) {
+                    Text("稍後再說", color = ItachiColors.MutedText)
+                }
+            }
+        )
     }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -775,41 +1059,78 @@ private fun PermissionsAndOverlayTab(
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = ItachiColors.GlassCard,
-                border = BorderStroke(1.dp, ItachiColors.GlassBorder),
+                border = BorderStroke(
+                    1.dp,
+                    if (overlayRunning) ItachiColors.Cyan.copy(alpha = 0.7f) else ItachiColors.GlassBorder
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("全局悬浮驾驶舱球", color = ItachiColors.IceText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("懸浮之眼（Floating Oculus Iris）", color = ItachiColors.CyanBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "悬浮窗权限：${if (canOverlay) "✅ 已授权" else "未授权"} · 运行状态：${if (overlayRunning) "运行中" else "已关闭"}",
-                        color = ItachiColors.MutedText,
+                        "懸浮窗權限：${if (canOverlay) "✅ 已授權" else "未授權"} · 服務狀態：${if (overlayRunning) "運行中（切出主介面自動浮現）" else "已關閉"}",
+                        color = if (overlayRunning) ItachiColors.GoodGreen else ItachiColors.MutedText,
                         fontSize = 12.sp
                     )
+                    Text(
+                        "手勢操作：短按開始／結束語音傾聽 · 長按 (0.5s) 震動並展開全介面 · 拖曳放開自動貼邊記憶位置。",
+                        color = ItachiColors.MutedText,
+                        fontSize = 11.sp
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!canOverlay) {
-                            OutlinedButton(onClick = {
-                                val intent = Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
-                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                context.startActivity(intent)
-                            }) { Text("授予悬浮窗权限") }
-                        } else {
-                            Button(
-                                onClick = {
-                                    if (overlayRunning) {
-                                        FloatingCockpitService.stop(context)
-                                        overlayRunning = false
-                                    } else {
-                                        overlayRunning = FloatingCockpitService.start(context)
+                        Button(
+                            onClick = {
+                                val granted = Settings.canDrawOverlays(context)
+                                canOverlay = granted
+                                if (!granted) {
+                                    showOverlayPermissionDialog = true
+                                } else if (overlayRunning) {
+                                    FloatingCockpitService.stop(context)
+                                } else {
+                                    val started = FloatingCockpitService.start(context, initiallyVisible = false)
+                                    if (started) {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "懸浮之眼已啟動，切換至桌面或其他 App 時自動浮現",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
                                     }
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (overlayRunning) ItachiColors.AlertRed else ItachiColors.Cyan,
-                                    contentColor = if (overlayRunning) Color.White else ItachiColors.Obsidian
-                                )
-                            ) { Text(if (overlayRunning) "关闭悬浮球" else "启动悬浮球") }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (overlayRunning) ItachiColors.AlertRed else ItachiColors.Cyan,
+                                contentColor = if (overlayRunning) Color.White else ItachiColors.Obsidian
+                            )
+                        ) { Text(if (overlayRunning) "關閉懸浮之眼" else "啟動懸浮之眼") }
+
+                        if (!canOverlay) {
+                            OutlinedButton(onClick = { showOverlayPermissionDialog = true }) {
+                                Text("授予懸浮窗權限")
+                            }
                         }
+                    }
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("退到背景自動顯示懸浮之眼", color = ItachiColors.IceText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("離開主駕駛艙時自動喚出懸浮之眼；回到全螢幕介面時自動隱藏，不重疊兩層眼睛。", color = ItachiColors.MutedText, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = autoShowInBackground,
+                            onCheckedChange = { enabled ->
+                                if (enabled && !Settings.canDrawOverlays(context)) {
+                                    canOverlay = false
+                                    showOverlayPermissionDialog = true
+                                } else {
+                                    autoShowInBackground = enabled
+                                    container.settings.set("overlay.auto_background", enabled.toString(), Origin.OWNER)
+                                }
+                            }
+                        )
                     }
                 }
             }

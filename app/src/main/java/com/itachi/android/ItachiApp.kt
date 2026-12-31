@@ -23,6 +23,7 @@ import com.itachi.android.service.DailyBackupWorker
 import com.itachi.android.service.LocalLlamaMind
 import com.itachi.android.service.OfflineModelManager
 import com.itachi.android.service.ReminderStore
+import com.itachi.android.service.SherpaOnnxSttEngine
 import com.itachi.android.service.ToolRegistry
 import com.itachi.android.service.UsageTracker
 import com.itachi.android.service.VoskSttEngine
@@ -70,6 +71,7 @@ class ItachiContainer(app: Application) {
     val cloudMind = CloudMind(settings, secrets, usage)
     val cortex = Cortex { listOf(localLlama, cloudMind) }
     val voskStt = VoskSttEngine(app)
+    val sherpaStt = SherpaOnnxSttEngine(app, settings)
 
     private val uiTurnSeq = AtomicLong(1L)
 
@@ -116,7 +118,8 @@ class ItachiContainer(app: Application) {
         onStateChanged = { refreshReactiveState() },
         onAutoDeep = { _autoDeepActive.value = it },
         localLlama = localLlama,
-        voskStt = voskStt
+        voskStt = voskStt,
+        sherpaStt = sherpaStt
     )
 
     val voice: AndroidVoiceEngine = AndroidVoiceEngine(
@@ -154,7 +157,8 @@ class ItachiContainer(app: Application) {
                 }
             )
         },
-        voskStt = voskStt
+        voskStt = voskStt,
+        sherpaStt = sherpaStt
     )
 
     init {
@@ -166,8 +170,9 @@ class ItachiContainer(app: Application) {
         _turns.value = hydrated
         refreshReactiveState()
         runCatching { DailyBackupWorker.schedule(app) }
-        // Non-blocking background preload of offline Vosk model if already unpacked on device/assets.
+        // Non-blocking background preload of offline STT models if already installed on device.
         runCatching { voskStt.loadModel() }
+        runCatching { sherpaStt.loadModel() }
     }
 
     fun appendTurn(fromOwner: Boolean, text: String, scene: Scene? = null, deep: Boolean = false) {
@@ -199,6 +204,10 @@ class ItachiContainer(app: Application) {
     fun release() {
         try {
             voice.release()
+        } catch (_: Throwable) {
+        }
+        try {
+            sherpaStt.release()
         } catch (_: Throwable) {
         }
         try {

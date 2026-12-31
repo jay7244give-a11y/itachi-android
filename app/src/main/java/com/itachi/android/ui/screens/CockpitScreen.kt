@@ -81,10 +81,13 @@ fun CockpitScreen(
     val halted by container.halted.collectAsState()
     val pendingApprovals by container.pendingApprovals.collectAsState()
     val workflowList by container.workflowList.collectAsState()
+    val overlayRunning by com.itachi.android.hands.FloatingCockpitService.runningFlow.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     var inputText by remember { mutableStateOf("") }
     var deepFocus by remember { mutableStateOf(false) }
     var showMacroDialog by remember { mutableStateOf(false) }
+    var showOverlayPermDialog by remember { mutableStateOf(false) }
     var macroName by remember { mutableStateOf("") }
     var macroCmd by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -118,6 +121,36 @@ fun CockpitScreen(
     val effectiveVoiceMode = when {
         mood == "thinking" -> VoiceMode.THINKING
         else -> voiceState.mode
+    }
+
+    if (showOverlayPermDialog) {
+        AlertDialog(
+            onDismissRequest = { showOverlayPermDialog = false },
+            containerColor = ItachiColors.GlassCard,
+            title = { Text("需要懸浮窗權限", color = ItachiColors.IceText, fontSize = 16.sp) },
+            text = {
+                Text(
+                    "啟用「懸浮之眼」需允許 ITACHI 顯示在其他應用程式上層，授權後切至其他 App 即可短按語音、長按展開全介面、拖曳自動貼邊。",
+                    color = ItachiColors.MutedText,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showOverlayPermDialog = false
+                    val intent = android.content.Intent(
+                        android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:${context.packageName}")
+                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(intent) }
+                }) { Text("前往授權", color = ItachiColors.CyanBright) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOverlayPermDialog = false }) {
+                    Text("取消", color = ItachiColors.MutedText)
+                }
+            }
+        )
     }
 
     if (showMacroDialog) {
@@ -187,7 +220,30 @@ fun CockpitScreen(
                     fontSize = 11.sp
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AssistChip(
+                    onClick = {
+                        if (!android.provider.Settings.canDrawOverlays(context)) {
+                            showOverlayPermDialog = true
+                        } else if (overlayRunning) {
+                            com.itachi.android.hands.FloatingCockpitService.stop(context)
+                        } else {
+                            val started = com.itachi.android.hands.FloatingCockpitService.start(context, initiallyVisible = false)
+                            if (started) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "懸浮之眼已啟動，切至其他 App 時自動浮現",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    },
+                    label = { Text(if (overlayRunning) "懸浮中" else "懸浮眼", fontSize = 11.sp) },
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = if (overlayRunning) ItachiColors.Cyan.copy(alpha = 0.25f) else ItachiColors.GlassCard,
+                        labelColor = if (overlayRunning) ItachiColors.CyanBright else ItachiColors.MutedText
+                    )
+                )
                 AssistChip(
                     onClick = { deepFocus = !deepFocus },
                     label = { Text(if (deepFocus) "深焦" else "自动", fontSize = 11.sp) },

@@ -26,8 +26,15 @@ jobs:
         with:
           gradle-version: '8.8'
 
-      - name: Run unit tests and assemble Debug APK with llama.cpp + Vosk
-        run: gradle testDebugUnitTest assembleDebug -PenableLocalLlama=true -PenableVosk=true --no-daemon
+      - name: Download official Sherpa-ONNX Android AAR (v2.0.4)
+        run: |
+          mkdir -p app/libs
+          curl -fSL --retry 3 -o app/libs/sherpa-onnx.aar \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+          ls -lh app/libs/sherpa-onnx.aar
+
+      - name: Run unit tests and assemble Debug APK with llama.cpp + Vosk + Sherpa-ONNX
+        run: gradle testDebugUnitTest assembleDebug -PenableLocalLlama=true -PenableVosk=true -PenableSherpaOnnx=true --no-daemon
 
       - name: Compute APK metadata
         id: meta

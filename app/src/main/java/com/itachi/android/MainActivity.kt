@@ -65,6 +65,10 @@ import kotlinx.coroutines.withContext
  * - Supports SAF CreateDocument to export the signed HMAC audit ledger (JSONL).
  */
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_REQUEST_MIC_PERMISSION = "com.itachi.android.extra.REQUEST_MIC_PERMISSION"
+    }
+
     private val pendingSharedText = mutableStateOf<String?>(null)
 
     private val speechFallbackLauncher = registerForActivityResult(
@@ -132,6 +136,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val importSherpaArchiveLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val container = (application as ItachiApp).container
+        val displayName = resolveDocumentDisplayName(uri) ?: "sherpa-model.tar.bz2"
+        Toast.makeText(this, "正在匯入 Sherpa-ONNX 模型：$displayName…", Toast.LENGTH_SHORT).show()
+        container.sherpaStt.importModelArchive(
+            inputStreamProvider = { contentResolver.openInputStream(uri) },
+            displayFileName = displayName
+        ) { ok, msg ->
+            runOnUiThread {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (ok) msg else "匯入失敗：$msg",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun resolveDocumentDisplayName(uri: android.net.Uri): String? {
+        return runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment
+    }
+
     private val exportLedgerLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/jsonl")
     ) { uri ->
@@ -163,6 +202,7 @@ class MainActivity : ComponentActivity() {
         }
         if (savedInstanceState == null) {
             consumeShareIntent(intent)
+            handleOverlayMicRequestIntent(intent)
         }
 
         val container = (application as ItachiApp).container
@@ -297,6 +337,17 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onExportSignedLedger = {
                                     exportLedgerLauncher.launch("itachi-signed-ledger.jsonl")
+                                },
+                                onImportSherpaModel = {
+                                    importSherpaArchiveLauncher.launch(
+                                        arrayOf(
+                                            "application/x-bzip2",
+                                            "application/zip",
+                                            "application/x-tar",
+                                            "application/octet-stream",
+                                            "*/*"
+                                        )
+                                    )
                                 }
                             )
                         }
@@ -306,10 +357,43 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Never overlap two eyes when full-screen Cockpit is in foreground.
+        if (com.itachi.android.hands.FloatingCockpitService.isRunning) {
+            com.itachi.android.hands.FloatingCockpitService.setOverlayVisible(this, false)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            val container = (application as ItachiApp).container
+            if (com.itachi.android.hands.FloatingCockpitService.isRunning) {
+                com.itachi.android.hands.FloatingCockpitService.setOverlayVisible(this, true)
+            } else if (
+                container.settings.flag("overlay.auto_background", false) &&
+                android.provider.Settings.canDrawOverlays(this)
+            ) {
+                com.itachi.android.hands.FloatingCockpitService.start(this, initiallyVisible = true)
+            }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeShareIntent(intent)
+        handleOverlayMicRequestIntent(intent)
+    }
+
+    private fun handleOverlayMicRequestIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_MIC_PERMISSION, false) == true) {
+            intent.removeExtra(EXTRA_REQUEST_MIC_PERMISSION)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
     }
 
     private fun consumeShareIntent(intent: Intent?) {

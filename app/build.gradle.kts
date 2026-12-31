@@ -13,12 +13,15 @@ android {
         applicationId = "com.itachi.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 906
-        versionName = "0.9.6-android"
+        versionCode = 907
+        versionName = "0.9.7-android"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
+        }
+        ndk {
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -62,7 +65,9 @@ android {
             pickFirsts += listOf(
                 "**/libc++_shared.so",
                 "**/libjnidispatch.so",
-                "**/libvosk.so"
+                "**/libvosk.so",
+                "**/libsherpa-onnx-jni.so",
+                "**/libonnxruntime.so"
             )
         }
     }
@@ -87,6 +92,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.apache.commons:commons-compress:1.21")
 
     // On-device llama.cpp GGUF inference runtime (MIT, arm64-v8a NEON, 16KB Android 15 ready).
     // Enabled in CI / online builds via -PenableLocalLlama=true; offline sandbox tests stay green without it.
@@ -100,6 +106,17 @@ dependencies {
         implementation("net.java.dev.jna:jna:5.13.0@aar")
         implementation("com.alphacephei:vosk-android:0.3.47") {
             exclude(group = "net.java.dev.jna", module = "jna")
+        }
+    }
+
+    // On-device Sherpa-ONNX streaming ASR runtime (Apache-2.0, arm64-v8a prebuilt AAR in app/libs/).
+    // Enabled in CI / online builds via -PenableSherpaOnnx=true; offline sandbox tests stay green without it.
+    if (project.findProperty("enableSherpaOnnx")?.toString()?.toBoolean() == true) {
+        val sherpaAar = file("libs/sherpa-onnx.aar")
+        if (sherpaAar.exists()) {
+            implementation(files(sherpaAar))
+        } else {
+            throw GradleException("enableSherpaOnnx=true requires app/libs/sherpa-onnx.aar (downloaded automatically in CI).")
         }
     }
 

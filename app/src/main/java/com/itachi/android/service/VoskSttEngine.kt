@@ -422,7 +422,9 @@ class VoskSttEngine(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
     }
-) {
+) : OfflineSttEngine {
+    override val providerType: SttProviderType = SttProviderType.VOSK
+
     companion object {
         const val DEFAULT_MODEL_NAME = "vosk-model-small-cn-0.22"
         const val DEFAULT_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip"
@@ -476,7 +478,7 @@ class VoskSttEngine(
         return File(File(ctx.filesDir, MODELS_SUBDIR), modelName)
     }
 
-    fun isModelReady(): Boolean = synchronized(stateLock) {
+    override fun isModelReady(): Boolean = synchronized(stateLock) {
         val cur = _status.value.state
         modelHandle != null && (cur == VoskSttState.READY || cur == VoskSttState.LISTENING)
     }
@@ -594,7 +596,7 @@ class VoskSttEngine(
     /**
      * Starts streaming 16kHz PCM microphone capture and offline recognition.
      */
-    fun startListening(
+    override fun startListening(
         onPartial: (String) -> Unit,
         onResult: (String) -> Unit,
         onError: (String) -> Unit
@@ -721,7 +723,7 @@ class VoskSttEngine(
     /**
      * Stops active microphone listening and releases per-session Recognizer/SpeechService safely.
      */
-    fun stopListening() {
+    override fun stopListening() {
         try {
             synchronized(stateLock) {
                 tearDownSessionLocked()
@@ -940,7 +942,7 @@ class VoskSttEngine(
     /**
      * Releases all native resources (SpeechService, Recognizer, Model) and marks the engine RELEASED.
      */
-    fun release() {
+    override fun release() {
         try {
             activeDownloadCall?.cancel()
         } catch (_: Throwable) {
