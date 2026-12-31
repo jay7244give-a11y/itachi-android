@@ -82,6 +82,7 @@ fun CockpitScreen(
     val pendingApprovals by container.pendingApprovals.collectAsState()
     val workflowList by container.workflowList.collectAsState()
     val overlayRunning by com.itachi.android.hands.FloatingCockpitService.runningFlow.collectAsState()
+    val routingPolicy by container.cortex.policy.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
 
     var inputText by remember { mutableStateOf("") }
@@ -105,7 +106,36 @@ fun CockpitScreen(
         scope.launch {
             val reply = container.assistant.ask(clean, via = "typed", deepRequested = deepFocus)
             CueSynth.playAsync(if (reply.ok) CueSynth.Cue.DONE else CueSynth.Cue.WARN)
-            container.appendTurn(fromOwner = false, text = reply.text, scene = reply.scene, deep = reply.deep)
+            container.appendTurn(
+                fromOwner = false,
+                text = reply.text,
+                scene = reply.scene,
+                deep = reply.deep,
+                answeredBy = reply.answeredBy,
+                originalPrompt = clean
+            )
+        }
+    }
+
+    fun retryWithCloud(prompt: String) {
+        val clean = prompt.trim()
+        if (clean.isBlank()) return
+        scope.launch {
+            val reply = container.assistant.ask(
+                text = clean,
+                via = "retry_cloud",
+                deepRequested = true,
+                overridePolicy = com.itachi.android.core.mind.RoutingPolicy.CLOUD_FIRST
+            )
+            CueSynth.playAsync(if (reply.ok) CueSynth.Cue.DONE else CueSynth.Cue.WARN)
+            container.appendTurn(
+                fromOwner = false,
+                text = reply.text,
+                scene = reply.scene,
+                deep = reply.deep,
+                answeredBy = reply.answeredBy,
+                originalPrompt = clean
+            )
         }
     }
 
@@ -220,7 +250,36 @@ fun CockpitScreen(
                     fontSize = 11.sp
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AssistChip(
+                    onClick = {
+                        val next = routingPolicy.next()
+                        container.cortex.setPolicy(next)
+                        android.widget.Toast.makeText(
+                            context,
+                            "AI 主控模式：${next.displayName}",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    label = { Text(routingPolicy.shortLabel, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                    colors = AssistChipDefaults.assistChipColors(
+                        containerColor = when (routingPolicy) {
+                            com.itachi.android.core.mind.RoutingPolicy.CLOUD_FIRST -> ItachiColors.DeepGold.copy(alpha = 0.24f)
+                            com.itachi.android.core.mind.RoutingPolicy.LOCAL_FIRST -> ItachiColors.GoodGreen.copy(alpha = 0.22f)
+                            com.itachi.android.core.mind.RoutingPolicy.LOCAL_ONLY -> ItachiColors.GlassSurface
+                            com.itachi.android.core.mind.RoutingPolicy.AUTO_SMART -> ItachiColors.Cyan.copy(alpha = 0.22f)
+                        },
+                        labelColor = when (routingPolicy) {
+                            com.itachi.android.core.mind.RoutingPolicy.CLOUD_FIRST -> ItachiColors.DeepGold
+                            com.itachi.android.core.mind.RoutingPolicy.LOCAL_FIRST -> ItachiColors.GoodGreen
+                            com.itachi.android.core.mind.RoutingPolicy.LOCAL_ONLY -> ItachiColors.IceText
+                            com.itachi.android.core.mind.RoutingPolicy.AUTO_SMART -> ItachiColors.CyanBright
+                        }
+                    )
+                )
                 AssistChip(
                     onClick = {
                         if (!android.provider.Settings.canDrawOverlays(context)) {
@@ -371,6 +430,37 @@ fun CockpitScreen(
                             )
                         }
                     }
+                    if (!turn.fromOwner && turn.answeredBy.isNotBlank()) {
+                        val isLocalSource = turn.answeredBy.startsWith("LOCAL:")
+                        val sourceDisplay = formatSourceBadge(turn.answeredBy)
+                        Row(
+                            modifier = Modifier.padding(start = 6.dp, top = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = sourceDisplay,
+                                color = if (isLocalSource) ItachiColors.GoodGreen.copy(alpha = 0.85f) else ItachiColors.CyanBright.copy(alpha = 0.85f),
+                                fontSize = 10.sp
+                            )
+                            if (isLocalSource && turn.originalPrompt.isNotBlank() && container.cloudMind.isAvailable) {
+                                Surface(
+                                    onClick = { retryWithCloud(turn.originalPrompt) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ItachiColors.DeepGold.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, ItachiColors.DeepGold.copy(alpha = 0.45f))
+                                ) {
+                                    Text(
+                                        text = "改由雲端重答",
+                                        color = ItachiColors.DeepGold,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (turn.scene != null && turn.scene.kind != "notice") {
                         Spacer(Modifier.height(6.dp))
                         HolographicSceneCard(
@@ -483,5 +573,31 @@ fun CockpitScreen(
                 )
             }
         }
+    }
+}
+
+private fun formatSourceBadge(answeredBy: String): String {
+    val clean = answeredBy.trim()
+    return when {
+        clean.startsWith("LOCAL:") -> {
+            val raw = clean.removePrefix("LOCAL:").trim()
+            val friendly = when {
+                raw.contains("qwen", ignoreCase = true) && raw.contains("3b", ignoreCase = true) -> "Qwen 3B"
+                raw.contains("qwen", ignoreCase = true) && raw.contains("1.5b", ignoreCase = true) -> "Qwen 1.5B"
+                raw.contains("gemma", ignoreCase = true) -> "Gemma"
+                raw.length > 26 -> raw.take(24) + "…"
+                else -> raw
+            }
+            "端側 $friendly"
+        }
+        clean.startsWith("CLOUD:") -> {
+            val raw = clean.removePrefix("CLOUD:").trim()
+            val short = raw
+                .replace("Hugging Face", "HF Router")
+                .replace("Google Gemini", "Gemini")
+            val trimmed = if (short.length > 34) short.take(32) + "…" else short
+            "雲端 $trimmed"
+        }
+        else -> clean
     }
 }

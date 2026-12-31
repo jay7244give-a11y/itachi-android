@@ -119,8 +119,64 @@ private fun AiProviderSettingsTab(
     var statusMsg by remember { mutableStateOf("") }
     var discoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
     val hasSavedKey = remember(selectedId, statusMsg) { container.secrets.has(provider.secretName) }
+    val routingPolicy by container.cortex.policy.collectAsState()
+    val cloudConfigured = remember(selectedId, statusMsg, customUrl) { container.cloudMind.isAvailable }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = ItachiColors.GlassCard,
+                border = BorderStroke(1.dp, ItachiColors.GlassBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("AI 主控模式（雲端 / 本地調度權）", color = ItachiColors.CyanBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        com.itachi.android.core.mind.RoutingPolicy.entries.forEach { policy ->
+                            FilterChip(
+                                selected = routingPolicy == policy,
+                                onClick = {
+                                    container.cortex.setPolicy(policy)
+                                    statusMsg = "AI 主控模式已切換為「${policy.displayName}」"
+                                },
+                                label = { Text(policy.displayName, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                    Text(
+                        "目前模式：${routingPolicy.displayName} — ${routingPolicy.description}",
+                        color = ItachiColors.IceText,
+                        fontSize = 11.sp
+                    )
+                    if (!cloudConfigured && (
+                            routingPolicy == com.itachi.android.core.mind.RoutingPolicy.CLOUD_FIRST ||
+                                routingPolicy == com.itachi.android.core.mind.RoutingPolicy.AUTO_SMART
+                            )
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = ItachiColors.DeepGold.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, ItachiColors.DeepGold.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "提示：尚未偵測到可用的雲端 API Key（目前選擇：${provider.name}）。請於下方填入 Hugging Face Router / Gemini / OpenAI API Key 並點擊「保存」，即可啟用雲端主控與複雜任務自動升級。",
+                                color = ItachiColors.DeepGold,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Text("选择 AI 服务商（自带 Key / 本地服务）", color = ItachiColors.CyanBright, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))

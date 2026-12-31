@@ -810,4 +810,163 @@ class ItachiSecurityAndCoreTest {
         // Security check: disallowed/unknown inline tool calls are NEVER extracted
         assertNull(cortex.extractInlineToolCalls("""<tool_call>{"name":"rm_rf","arguments":{}}</tool_call>""", setOf("app_open")))
     }
+
+    @Test
+    fun routingPolicy_cloudFirstLocalOnlyAutoSmartAndAutoEscalationWork() = runTest {
+        var localCalls = 0
+        var cloudCalls = 0
+        var localReplyText = "端側快速回覆完成"
+        var cloudShouldFail = false
+
+        val fakeLocal = object : IMind {
+            override val id = "local-gguf"
+            override val isPrivate = true
+            override val isAvailable = true
+            override suspend fun chat(messages: JsonArray, tools: JsonArray?, deep: Boolean, maxTokens: Int): JsonObject {
+                localCalls++
+                return buildJsonObject {
+                    put("choices", buildJsonArray {
+                        add(buildJsonObject {
+                            put("message", buildJsonObject { put("content", localReplyText) })
+                        })
+                    })
+                }
+            }
+        }
+        val fakeCloud = object : IMind {
+            override val id = "huggingface"
+            override val isPrivate = false
+            override val isAvailable = true
+            override suspend fun chat(messages: JsonArray, tools: JsonArray?, deep: Boolean, maxTokens: Int): JsonObject {
+                cloudCalls++
+                if (cloudShouldFail) throw IllegalStateException("network offline")
+                return buildJsonObject {
+                    put("choices", buildJsonArray {
+                        add(buildJsonObject {
+                            put("message", buildJsonObject { put("content", "雲端完整 Schema 與腳本已生成") })
+                        })
+                    })
+                }
+            }
+        }
+
+        // 1. CLOUD_FIRST prioritizes cloud over local and tags answeredBy with CLOUD:
+        val cortex = Cortex(initialPolicy = com.itachi.android.core.mind.RoutingPolicy.CLOUD_FIRST) {
+            listOf(fakeLocal, fakeCloud)
+        }
+        val cloudFirstRes = cortex.think(
+            systemPrompt = "sys",
+            history = listOf("user" to "你好"),
+            tools = emptyList(),
+            deep = false,
+            privateOnly = false,
+            isPrivateTouched = { false }
+        )
+        assertEquals(1, cloudCalls)
+        assertEquals(0, localCalls)
+        assertTrue(cloudFirstRes.answeredBy.startsWith("CLOUD:"))
+
+        // CLOUD_FIRST gracefully falls back to local when cloud fails (offline)
+        cloudShouldFail = true
+        val fallbackRes = cortex.think(
+            systemPrompt = "sys",
+            history = listOf("user" to "離線測試"),
+            tools = emptyList(),
+            deep = false,
+            privateOnly = false,
+            isPrivateTouched = { false }
+        )
+        assertEquals(2, cloudCalls)
+        assertEquals(1, localCalls)
+        assertTrue(fallbackRes.answeredBy.startsWith("LOCAL:"))
+        cloudShouldFail = false
+
+        // 2. LOCAL_ONLY strictly calls local and NEVER calls cloud even when local expresses inability
+        cortex.setPolicy(com.itachi.android.core.mind.RoutingPolicy.LOCAL_ONLY)
+        localReplyText = "我不會建立資料庫，這超過能力範圍"
+        val prevCloudCalls = cloudCalls
+        val localOnlyRes = cortex.think(
+            systemPrompt = "sys",
+            history = listOf("user" to "幫我建立 SQLite 資料庫"),
+            tools = emptyList(),
+            deep = true,
+            privateOnly = false,
+            isPrivateTouched = { false },
+            preferCloud = true
+        )
+        assertEquals("LOCAL_ONLY must never invoke cloud mind", prevCloudCalls, cloudCalls)
+        assertTrue(localOnlyRes.answeredBy.startsWith("LOCAL:"))
+
+        // 3. AUTO_SMART routes database/engineering keywords and >80-char prompts directly to cloud
+        val dbDecision = com.itachi.android.core.mind.DecisionRouter.decide(
+            rawText = "幫我建立一個 SQLite 資料庫與 ChromaDB 知識庫",
+            policy = com.itachi.android.core.mind.RoutingPolicy.AUTO_SMART,
+            cloudAvailable = true
+        )
+        assertTrue(dbDecision.preferCloud)
+        assertTrue(
+            dbDecision.lane == com.itachi.android.core.mind.RouteLane.CLOUD_FAST ||
+                dbDecision.lane == com.itachi.android.core.mind.RouteLane.CLOUD_DEEP
+        )
+
+        val longPrompt = "請幫我整理一份個人讀書筆記工作流，" + "包含每日摘錄、標籤分類、週回顧與跨裝置同步方式，".repeat(4)
+        assertTrue(longPrompt.length > 80)
+        val longDecision = com.itachi.android.core.mind.DecisionRouter.decide(
+            rawText = longPrompt,
+            policy = com.itachi.android.core.mind.RoutingPolicy.AUTO_SMART,
+            cloudAvailable = true
+        )
+        assertTrue(longDecision.preferCloud)
+        assertEquals(com.itachi.android.core.mind.RouteLane.CLOUD_DEEP, longDecision.lane)
+
+        cortex.setPolicy(com.itachi.android.core.mind.RoutingPolicy.AUTO_SMART)
+        val prevLocal = localCalls
+        val autoCloudRes = cortex.think(
+            systemPrompt = "sys",
+            history = listOf("user" to "幫我建立 SQLite 資料庫"),
+            tools = emptyList(),
+            deep = false,
+            privateOnly = false,
+            isPrivateTouched = { false },
+            preferCloud = dbDecision.preferCloud
+        )
+        assertEquals("AUTO_SMART complex prompt should go straight to cloud without hitting local", prevLocal, localCalls)
+        assertTrue(autoCloudRes.answeredBy.startsWith("CLOUD:"))
+
+        // 4. Auto-escalation guardrail: under AUTO_SMART/LOCAL_FIRST, incapable local reply escalates to cloud
+        localReplyText = "抱歉，我不會這個操作，超過能力範圍"
+        val escalateRes = cortex.think(
+            systemPrompt = "sys",
+            history = listOf("user" to "幫我寫個小工具"),
+            tools = emptyList(),
+            deep = false,
+            privateOnly = false,
+            isPrivateTouched = { false },
+            preferCloud = false
+        )
+        assertTrue(escalateRes.escalatedToCloud)
+        assertTrue(escalateRes.answeredBy.startsWith("CLOUD:"))
+        assertEquals("雲端完整 Schema 與腳本已生成", escalateRes.text)
+
+        // 5. Assistant system prompt explicitly distinguishes SQLite (SqlDriver) vs ChromaDB and forbids bare refusal
+        val db = JvmSqlDriver()
+        val clock = FakeItachiClock(1_760_000_000_000L)
+        val events = EventLog(db, clock)
+        val settings = SettingsStore(db, events, clock)
+        val memory = MemoryStore(db, events, clock)
+        val work = WorkStore(db, memory, clock)
+        val reminders = ReminderStore(db, clock)
+        val chats = ChatImportStore(db, clock)
+        val secrets = InMemorySecretsStore()
+        val usage = UsageTracker(db, settings, clock)
+        val cloud = CloudMind(settings, secrets, usage)
+        val guardian = GuardianService(db, events, settings, clock)
+        val assistant = Assistant(db, guardian, memory, work, reminders, chats, settings, cloud, cortex, FakeHands(), clock)
+        val sysPrompt = assistant.buildSystemPrompt()
+        assertTrue(sysPrompt.contains("SQLite"))
+        assertTrue(sysPrompt.contains("SqlDriver"))
+        assertTrue(sysPrompt.contains("ChromaDB"))
+        assertTrue(sysPrompt.contains("Schema"))
+        db.close()
+    }
 }

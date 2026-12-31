@@ -40,7 +40,9 @@ data class ChatTurnUi(
     val fromOwner: Boolean,
     val text: String,
     val scene: Scene? = null,
-    val deep: Boolean = false
+    val deep: Boolean = false,
+    val answeredBy: String = "",
+    val originalPrompt: String = ""
 )
 
 /**
@@ -69,7 +71,7 @@ class ItachiContainer(app: Application) {
     val offlineModels = OfflineModelManager(app, secrets)
     val localLlama = LocalLlamaMind(settings, offlineModels)
     val cloudMind = CloudMind(settings, secrets, usage)
-    val cortex = Cortex { listOf(localLlama, cloudMind) }
+    val cortex = Cortex(context = app) { listOf(localLlama, cloudMind) }
     val voskStt = VoskSttEngine(app)
     val sherpaStt = SherpaOnnxSttEngine(app, settings)
 
@@ -175,10 +177,17 @@ class ItachiContainer(app: Application) {
         runCatching { sherpaStt.loadModel() }
     }
 
-    fun appendTurn(fromOwner: Boolean, text: String, scene: Scene? = null, deep: Boolean = false) {
+    fun appendTurn(
+        fromOwner: Boolean,
+        text: String,
+        scene: Scene? = null,
+        deep: Boolean = false,
+        answeredBy: String = "",
+        originalPrompt: String = ""
+    ) {
         if (text.isBlank() && scene == null) return
         _turns.update { list ->
-            (list + ChatTurnUi(uiTurnSeq.getAndIncrement(), fromOwner, text, scene, deep)).takeLast(80)
+            (list + ChatTurnUi(uiTurnSeq.getAndIncrement(), fromOwner, text, scene, deep, answeredBy, originalPrompt)).takeLast(80)
         }
     }
 
